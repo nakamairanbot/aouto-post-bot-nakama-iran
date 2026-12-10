@@ -730,23 +730,14 @@ def generate_onepiece_news():
 """.strip()
 
     def ask_gemini(instruction):
-        response = requests.post(
-            GEMINI_URL,
-            headers={
-                "x-goog-api-key": GEMINI_KEY,
-                "Content-Type": "application/json",
+        return gemini_request({
+            "contents": [{"parts": [{"text": instruction}]}],
+            "generationConfig": {
+                "temperature": 0.2,
+                "maxOutputTokens": 2048,
+                "responseMimeType": "application/json",
             },
-            json={
-                "contents": [{"parts": [{"text": instruction}]}],
-                "generationConfig": {
-                    "temperature": 0.2,
-                    "maxOutputTokens": 2048,
-                    "responseMimeType": "application/json",
-                },
-            },
-            timeout=120,
-        )
-        return _extract_gemini_text(response)
+        })
 
     raw = ask_gemini(prompt)
     print("[Gemini RAW]", repr(raw), flush=True)
@@ -932,7 +923,10 @@ ADMIN_USER_IDS = {x.strip() for x in os.environ.get("ADMIN_USER_IDS", "").split(
 TELEGRAM_POLL_SECONDS = 2
 REVIEW_HOURS = 2
 MAX_ITEMS_PER_SOURCE = 2
-GEMINI_MAX_ATTEMPTS = 3
+GEMINI_MAX_ATTEMPTS = 2
+GEMINI_MIN_REQUEST_INTERVAL = 15  # سقف ۵ درخواست در دقیقه؛ حاشیه امن
+GEMINI_REQUEST_LOCK = threading.Lock()
+GEMINI_LAST_REQUEST_AT = 0.0
 
 NEWS_SOURCES = [
     {
@@ -1116,6 +1110,43 @@ def fetch_source_news(source):
     return all_items
 
 
+def gemini_request(payload):
+    """درخواست کنترل‌شده به Gemini با رعایت RPM و مدیریت جداگانه 429/503."""
+    global GEMINI_LAST_REQUEST_AT
+    response = None
+    with GEMINI_REQUEST_LOCK:
+        for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
+            wait_for = GEMINI_MIN_REQUEST_INTERVAL - (time.monotonic() - GEMINI_LAST_REQUEST_AT)
+            if wait_for > 0:
+                print(f"[Gemini] رعایت فاصله درخواست؛ {wait_for:.1f} ثانیه مکث.", flush=True)
+                time.sleep(wait_for)
+            GEMINI_LAST_REQUEST_AT = time.monotonic()
+            response = requests.post(
+                GEMINI_URL,
+                headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
+                json=payload,
+                timeout=120,
+            )
+            if response.status_code == 429:
+                # تکرار فوری 429 فقط سهمیه را بدتر می‌کند؛ درخواست بعدی باید پس از reset انجام شود.
+                retry_after = response.headers.get("Retry-After")
+                detail = ""
+                try:
+                    detail = response.json().get("error", {}).get("message", "")
+                except Exception:
+                    pass
+                raise RuntimeError(
+                    "Gemini HTTP 429؛ محدودیت سهمیه/سرعت. درخواست را تکرار نکردم تا سهمیه بیشتر مصرف نشود. "
+                    + (f"Retry-After={retry_after}. " if retry_after else "") + detail[:250]
+                )
+            if response.status_code != 503 or attempt == GEMINI_MAX_ATTEMPTS:
+                break
+            delay = 20 * attempt
+            print(f"[Gemini] خطای 503؛ تلاش نهایی پس از {delay} ثانیه.", flush=True)
+            time.sleep(delay)
+    return _extract_gemini_text(response)
+
+
 def translate_source_item(source, item):
     if not GEMINI_KEY:
         raise RuntimeError("GEMINI_KEY تنظیم نشده است.")
@@ -1138,20 +1169,7 @@ def translate_source_item(source, item):
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048, "responseMimeType": "application/json"},
     }
-    response = None
-    for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
-        response = requests.post(
-            GEMINI_URL,
-            headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
-            json=payload,
-            timeout=120,
-        )
-        if response.status_code != 503 or attempt == GEMINI_MAX_ATTEMPTS:
-            break
-        delay = 2 ** attempt
-        print(f"[Gemini] خطای 503؛ تلاش {attempt + 1}/{GEMINI_MAX_ATTEMPTS} پس از {delay} ثانیه.", flush=True)
-        time.sleep(delay)
-    raw = _extract_gemini_text(response)
+    raw = gemini_request(payload)
     parsed = _parse_news_json(raw)
     if "NO_VERIFIED_NEWS" in raw or parsed is None:
         return None
