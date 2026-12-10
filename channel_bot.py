@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ربات اخبار ناکاما ایران؛ دریافت خبر، ترجمه با Gemini و بازبینی/انتشار."""
+"""ربات اخبار ناکاما ایران؛ دریافت خبر، ترجمه با Gemini یا SambaNova و بازبینی/انتشار."""
 
 import html
 import json
@@ -28,6 +28,9 @@ except ImportError:
 # اطلاعات حساس فقط در Environment Variables هاست قرار بگیرند.
 TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 GEMINI_KEY = os.environ.get("GEMINI_KEY", "").strip()
+SAMBANOVA_API_KEY = os.environ.get("SAMBANOVA_API_KEY", "").strip()
+SAMBANOVA_MODEL = os.environ.get("SAMBANOVA_MODEL", "gemma-4-31B-it").strip()
+SAMBANOVA_URL = "https://api.sambanova.ai/v1/chat/completions"
 
 CHANNEL = "@nakama_iran"
 CHANNEL_NAME = "Nakama_Iran"
@@ -438,7 +441,10 @@ TELEGRAM_POLL_SECONDS = 2
 MAX_ITEMS_PER_SOURCE = 1
 GEMINI_MAX_ATTEMPTS = 2
 GEMINI_MIN_REQUEST_INTERVAL = 15  # سقف ۵ درخواست در دقیقه؛ حاشیه امن
-GEMINI_429_COOLDOWN_SECONDS = 3600  # پس از 429، یک ساعت هیچ درخواست تازه‌ای نفرست
+GEMINI_429_COOLDOWN_SECONDS = 300  # فقط در خطای نامشخص؛ RPM/RPD جداگانه تشخیص داده می‌شوند
+SAMBANOVA_MIN_REQUEST_INTERVAL = 3
+SAMBANOVA_LAST_REQUEST_AT = 0.0
+SAMBANOVA_REQUEST_LOCK = threading.Lock()
 GEMINI_REQUEST_LOCK = threading.Lock()
 GEMINI_LAST_REQUEST_AT = 0.0
 
@@ -668,70 +674,123 @@ def fetch_source_news(source):
     return all_items
 
 
-class GeminiQuotaError(RuntimeError):
-    """خطای 429؛ کل صف این اجرا باید متوقف شود تا سهمیه بیشتر مصرف نشود."""
+class AIQuotaError(RuntimeError):
+    """توقف کنترل‌شده برای محدودیت سهمیه/سرعت یک ارائه‌دهنده هوش مصنوعی."""
+
+
+GeminiQuotaError = AIQuotaError
+
+
+def _retry_after_seconds(response):
+    value = response.headers.get("Retry-After", "").strip()
+    if not value:
+        return None
+    try:
+        return max(1, int(float(value)))
+    except (TypeError, ValueError):
+        try:
+            dt = parsedate_to_datetime(value)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return max(1, int((dt - datetime.now(timezone.utc)).total_seconds()))
+        except Exception:
+            return None
+
+
+def _next_pacific_midnight_seconds():
+    now = datetime.now(ZoneInfo("America/Los_Angeles"))
+    tomorrow = (now + timedelta(days=1)).date()
+    reset = datetime.combine(tomorrow, datetime.min.time(), tzinfo=ZoneInfo("America/Los_Angeles"))
+    return max(60, int((reset - now).total_seconds()))
 
 
 def gemini_request(payload):
-    """درخواست کنترل‌شده به Gemini؛ 429 را در PostgreSQL به‌صورت سراسری cooldown می‌کند."""
+    """درخواست Gemini با تشخیص جداگانه RPM و RPD و ذخیره توقف در DB."""
     global GEMINI_LAST_REQUEST_AT
-    try:
-        pause_until = float(db_get_state("gemini_429_pause_until", "0"))
-    except Exception:
-        pause_until = 0
-    now_epoch = time.time()
-    if pause_until > now_epoch:
-        remaining = int(pause_until - now_epoch)
-        raise GeminiQuotaError(
-            f"Gemini به‌دلیل خطای 429 در حالت توقف ایمن است؛ حدود {remaining // 60 + 1} دقیقه دیگر تلاش نکن."
-        )
+    pause_until = float(db_get_state("gemini_pause_until", db_get_state("gemini_429_pause_until", "0")) or 0)
+    if pause_until > time.time():
+        remaining = int(pause_until - time.time())
+        raise AIQuotaError(f"Gemini موقتاً متوقف است؛ حدود {remaining // 60 + 1} دقیقه دیگر.")
     response = None
     with GEMINI_REQUEST_LOCK:
         for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
             wait_for = GEMINI_MIN_REQUEST_INTERVAL - (time.monotonic() - GEMINI_LAST_REQUEST_AT)
             if wait_for > 0:
-                print(f"[Gemini] رعایت فاصله درخواست؛ {wait_for:.1f} ثانیه مکث.", flush=True)
                 time.sleep(wait_for)
             GEMINI_LAST_REQUEST_AT = time.monotonic()
             response = requests.post(
                 GEMINI_URL,
                 headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
-                json=payload,
-                timeout=120,
+                json=payload, timeout=120,
             )
             if response.status_code == 429:
-                # تکرار فوری 429 فقط سهمیه را بدتر می‌کند؛ درخواست بعدی باید پس از reset انجام شود.
-                retry_after = response.headers.get("Retry-After")
-                detail = ""
                 try:
                     detail = response.json().get("error", {}).get("message", "")
                 except Exception:
-                    pass
-                cooldown = GEMINI_429_COOLDOWN_SECONDS
-                if retry_after:
-                    try:
-                        cooldown = max(cooldown, int(retry_after))
-                    except (TypeError, ValueError):
-                        pass
-                try:
-                    db_set_state("gemini_429_pause_until", str(time.time() + cooldown))
-                except Exception as state_error:
-                    print(f"[Gemini] ذخیره cooldown ناموفق بود: {state_error}", flush=True)
-                raise GeminiQuotaError(
-                    f"Gemini HTTP 429؛ صف متوقف شد و تا {cooldown // 60} دقیقه درخواست جدید ارسال نمی‌شود. "
-                    + (f"Retry-After={retry_after}. " if retry_after else "") + detail[:250]
-                )
+                    detail = response.text[:500]
+                retry_after = _retry_after_seconds(response)
+                detail_lower = detail.lower()
+                if "rpd" in detail_lower or "per day" in detail_lower or "requests_per_day" in detail_lower or "daily" in detail_lower:
+                    cooldown = _next_pacific_midnight_seconds()
+                    reason = "سهمیه روزانه تمام شده"
+                elif "rpm" in detail_lower or "per minute" in detail_lower or "requests_per_minute" in detail_lower:
+                    cooldown = retry_after or 60
+                    reason = "محدودیت سرعت درخواست"
+                else:
+                    cooldown = retry_after or GEMINI_429_COOLDOWN_SECONDS
+                    reason = "محدودیت 429 با علت نامشخص"
+                if retry_after is not None:
+                    cooldown = max(cooldown, retry_after)
+                db_set_state("gemini_pause_until", str(time.time() + cooldown))
+                raise AIQuotaError(f"Gemini: {reason}؛ توقف {cooldown // 60} دقیقه‌ای. {detail[:220]}")
             if response.status_code != 503 or attempt == GEMINI_MAX_ATTEMPTS:
                 break
-            delay = 20 * attempt
-            print(f"[Gemini] خطای 503؛ تلاش نهایی پس از {delay} ثانیه.", flush=True)
-            time.sleep(delay)
+            time.sleep(20 * attempt)
     return _extract_gemini_text(response)
 
 
-def translate_source_item(source, item):
-    if not GEMINI_KEY:
-        raise RuntimeError("GEMINI_KEY تنظیم نشده است.")
+def sambanova_request(prompt):
+    """درخواست مستقل SambaNova از طریق API سازگار با OpenAI."""
+    global SAMBANOVA_LAST_REQUEST_AT
+    pause_until = float(db_get_state("sambanova_pause_until", "0") or 0)
+    if pause_until > time.time():
+        remaining = int(pause_until - time.time())
+        raise AIQuotaError(f"SambaNova موقتاً متوقف است؛ حدود {remaining // 60 + 1} دقیقه دیگر.")
+    if not SAMBANOVA_API_KEY:
+        raise RuntimeError("SAMBANOVA_API_KEY در Environment Variables تنظیم نشده است.")
+    with SAMBANOVA_REQUEST_LOCK:
+        wait_for = SAMBANOVA_MIN_REQUEST_INTERVAL - (time.monotonic() - SAMBANOVA_LAST_REQUEST_AT)
+        if wait_for > 0:
+            time.sleep(wait_for)
+        SAMBANOVA_LAST_REQUEST_AT = time.monotonic()
+        response = requests.post(
+            SAMBANOVA_URL,
+            headers={"Authorization": f"Bearer {SAMBANOVA_API_KEY}", "Content-Type": "application/json"},
+            json={
+                "model": SAMBANOVA_MODEL,
+                "messages": [
+                    {"role": "system", "content": "Return only valid JSON with keys title and summary. Do not use markdown."},
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0.2,
+                "max_tokens": 2048,
+            },
+            timeout=120,
+        )
+    if response.status_code == 429:
+        retry_after = _retry_after_seconds(response) or 60
+        db_set_state("sambanova_pause_until", str(time.time() + retry_after))
+        raise AIQuotaError(f"SambaNova HTTP 429؛ تا {retry_after} ثانیه مکث. {response.text[:220]}")
+    if not response.ok:
+        raise RuntimeError(f"SambaNova HTTP {response.status_code}: {response.text[:500]}")
+    data = response.json()
+    try:
+        return data["choices"][0]["message"]["content"].strip()
+    except (KeyError, IndexError, TypeError, AttributeError):
+        raise RuntimeError("SambaNova پاسخ متنی قابل‌استفاده‌ای برنگرداند.")
+
+
+def translate_source_item(source, item, provider="gemini"):
     published = parse_feed_date(item.get("published"))
     published_local = published.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y-%m-%d %H:%M") if published else "نامشخص"
     prompt = f"""
@@ -747,11 +806,18 @@ def translate_source_item(source, item):
 خروجی فقط JSON معتبر باشد:
 {{"title":"عنوان فارسی دقیق","summary":"ترجمه فارسی کامل و وفادار متن پست"}}
 """.strip()
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048, "responseMimeType": "application/json"},
-    }
-    raw = gemini_request(payload)
+    if provider == "sambanova":
+        raw = sambanova_request(prompt)
+    elif provider == "gemini":
+        if not GEMINI_KEY:
+            raise RuntimeError("GEMINI_KEY تنظیم نشده است.")
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048, "responseMimeType": "application/json"},
+        }
+        raw = gemini_request(payload)
+    else:
+        raise ValueError("ارائه‌دهنده هوش مصنوعی ناشناخته است.")
     parsed = _parse_news_json(raw)
     if "NO_VERIFIED_NEWS" in raw or parsed is None:
         return None
@@ -871,9 +937,9 @@ def channels_status_text():
     return "\n\n".join(lines)
 
 
-def process_source(source):
-    """فقط قدیمی‌ترین پست واجد شرایطِ امروز را با Gemini آماده بازبینی می‌کند."""
-    print(f"[NEWS] بررسی دستی @{source['account']}", flush=True)
+def process_source(source, provider="gemini"):
+    """فقط قدیمی‌ترین پست واجد شرایط امروز را با مدل انتخاب‌شده آماده بازبینی می‌کند."""
+    print(f"[NEWS] بررسی دستی @{source['account']} با {provider}", flush=True)
     candidates, total, today_tehran = get_today_unseen_items(source)
     print(
         f"[NEWS] تاریخ مبنا: {today_tehran.isoformat()} ({TIMEZONE})؛ "
@@ -889,7 +955,7 @@ def process_source(source):
     # فید پیش از این بر اساس زمان صعودی مرتب شده؛ فقط اولین/قدیمی‌ترین پست امروز انتخاب می‌شود.
     item = candidates[0]
     try:
-        translated = translate_source_item(source, item)
+        translated = translate_source_item(source, item, provider=provider)
         if translated is None:
             print(f"[NEWS] محتوای قابل ترجمه نبود؛ رد شد: {item['link']}", flush=True)
             db_add_seen(source["key"], item)
@@ -926,7 +992,7 @@ def process_source(source):
             conn.commit()
         print(f"[NEWS] خبر {row_id} برای بازبینی ارسال شد؛ هنوز منتشر نشده است.", flush=True)
         return 1
-    except GeminiQuotaError as ex:
+    except AIQuotaError as ex:
         print(f"[NEWS BATCH STOP] @{source['account']} {item.get('link')}: {ex}", flush=True)
         return 0
     except Exception as ex:
@@ -1010,6 +1076,24 @@ def reject_pending_news(row_id, callback_query):
     tg("sendMessage", chat_id=msg.get("chat", {}).get("id"), text=f"❌ خبر شماره {row_id} رد شد.", reply_markup=home_keyboard())
 
 
+def ai_choice_keyboard(source_key):
+    return {"inline_keyboard": [
+        [{"text": "✨ Gemini", "callback_data": f"ai:gemini:{source_key}"}],
+        [{"text": "⚡ SambaNova", "callback_data": f"ai:sambanova:{source_key}"}],
+        [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
+    ]}
+
+
+def show_ai_choice(chat_id, source, message=None):
+    text_value = f"🤖 <b>انتخاب هوش مصنوعی</b>\n\nبرای ساخت خبر {e(source['name'])} کدام مدل را استفاده کنیم؟"
+    if message:
+        tg("editMessageText", chat_id=chat_id, message_id=message.get("message_id"),
+           text=text_value, parse_mode="HTML", reply_markup=ai_choice_keyboard(source["key"]))
+    else:
+        tg("sendMessage", chat_id=chat_id, text=text_value, parse_mode="HTML",
+           reply_markup=ai_choice_keyboard(source["key"]))
+
+
 def home_keyboard():
     return {"inline_keyboard": [
         [{"text": "🏴‍☠️ اخبار وان‌پیس", "callback_data": "source:onepiece"}],
@@ -1071,16 +1155,24 @@ def handle_telegram_updates():
                     elif data_value.startswith("source:"):
                         key = data_value.split(":", 1)[1]
                         source = next((x for x in NEWS_SOURCES if x["key"] == key), None)
-                        tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="در حال بررسی...")
+                        tg("answerCallbackQuery", callback_query_id=callback_query["id"])
                         if source:
-                            tg("sendMessage", chat_id=chat_id, text=f"🔎 بررسی {source['name']} شروع شد...", reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
-                            try:
-                                count = process_source(source)
-                                result_text = "📝 یک پست برای بازبینی آماده شد." if count else "ℹ️ پست واجد شرایطی برای امروز پیدا نشد یا پردازش Gemini متوقف شد."
-                                tg("sendMessage", chat_id=chat_id, text=result_text, reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
-                            except Exception as ex:
-                                print(f"[SOURCE ERROR] {key}: {ex}", flush=True)
-                                tg("sendMessage", chat_id=chat_id, text="❌ بررسی منبع ناموفق بود؛ لاگ Render را بررسی کن.", reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
+                            show_ai_choice(chat_id, source, msg)
+                    elif data_value.startswith("ai:"):
+                        parts = data_value.split(":", 2)
+                        if len(parts) == 3 and parts[1] in ("gemini", "sambanova"):
+                            provider, key = parts[1], parts[2]
+                            source = next((x for x in NEWS_SOURCES if x["key"] == key), None)
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text=f"در حال اجرا با {provider}...")
+                            if source:
+                                tg("sendMessage", chat_id=chat_id, text=f"🔎 بررسی {source['name']} با {provider} شروع شد...", reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
+                                try:
+                                    count = process_source(source, provider=provider)
+                                    result_text = "📝 یک پست برای بازبینی آماده شد." if count else "ℹ️ پست واجد شرایطی پیدا نشد یا پردازش هوش مصنوعی متوقف شد."
+                                    tg("sendMessage", chat_id=chat_id, text=result_text, reply_markup=home_keyboard())
+                                except Exception as ex:
+                                    print(f"[SOURCE ERROR] {key}/{provider}: {ex}", flush=True)
+                                    tg("sendMessage", chat_id=chat_id, text=f"❌ اجرای {provider} ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
                     else:
                         match = re.fullmatch(r"(approve_news|reject_news|edit_news):(\d+)", data_value)
                         if match:
@@ -1188,13 +1280,13 @@ def start_web_server():
 def main():
     if not TOKEN:
         raise RuntimeError("BOT_TOKEN در Environment Variables تنظیم نشده است.")
-    if not GEMINI_KEY:
-        raise RuntimeError("GEMINI_KEY در Environment Variables تنظیم نشده است.")
+    if not GEMINI_KEY and not SAMBANOVA_API_KEY:
+        raise RuntimeError("حداقل یکی از GEMINI_KEY یا SAMBANOVA_API_KEY باید در Environment Variables تنظیم شود.")
 
     db_init()
     start_web_server()
     print("ربات خبری ناکاما ایران روشن شد؛ فقط قابلیت‌های خبری و هوش مصنوعی فعال‌اند.", flush=True)
-    print("پنل شیشه‌ای با /start؛ فقط یک خبرِ امروز در هر درخواست و انتشار با تأیید ادمین.", flush=True)
+    print("پنل شیشه‌ای با انتخاب Gemini/SambaNova؛ فقط یک خبرِ امروز در هر درخواست و انتشار با تأیید ادمین.", flush=True)
 
     threading.Thread(target=handle_telegram_updates, daemon=True).start()
 
