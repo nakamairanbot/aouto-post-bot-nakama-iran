@@ -1069,7 +1069,7 @@ def process_direct_post(post_url, provider="gemini", review_chat_id=None):
         "key": f"direct_{info['platform']}_{info['account'].lower()}",
         "name": info["name"], "account": info["account"],
         "hashtags": "#اخبار #انیمه #فیلم_و_سریال",
-        "heading": "📰 خبر از لینک منتخب",
+        "heading": "📰 پست منتخب ناکاماایران",
     }
     if info["platform"] == "instagram":
         item = fetch_instagram_post_metadata(info["canonical"])
@@ -1233,7 +1233,7 @@ def _source_for_key(source_key):
     if source is None and source_key.startswith("direct_"):
         account = source_key[len("direct_"):]
         source = {"key": source_key, "name": f"پست مستقیم از @{account}", "account": account,
-                  "hashtags": "#اخبار #انیمه #فیلم_و_سریال", "heading": "📰 خبر از لینک ارسالی"}
+                  "hashtags": "#اخبار #انیمه #فیلم_و_سریال", "heading": "📰 پست منتخب ناکاماایران"}
     return source
 
 
