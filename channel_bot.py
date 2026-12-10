@@ -94,3 +94,5 @@ def send_text(text):
         chat_id=CHANNEL,
         text=text,
         parse_mode="HTML",
+        link_preview_options={"is_disabled": True},
+    )
