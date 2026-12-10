@@ -42,7 +42,7 @@ TEST = False
 
 # تست زمان روشن‌شدن برنامه؛ در حالت عادی خالی بماند تا با هر Deploy پست ناخواسته نفرستد.
 # گزینه‌ها: "onepiece", "onepiece_news", "anime", "movies", "quiz", "poll" یا ""
-TEST_ON_START = ""
+TEST_ON_START = "onepiece_news"
 
 # ---- اخبار روز وان‌پیس با Gemini + جست‌وجوی گوگل ----
 ONEPIECE_NEWS_ENABLED = True
