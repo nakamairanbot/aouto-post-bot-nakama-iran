@@ -27,6 +27,11 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+try:
+    import psycopg
+except ImportError:
+    psycopg = None
+
 
 # =====================================================================
 # تنظیمات
@@ -496,7 +501,7 @@ def fetch_news_from_feed(feed_url):
 
         # فید معمولاً از جدیدترین به قدیمی‌ترین مرتب است؛ با این حال
         # پایین‌تر همه موارد تاریخ‌دار را مرتب می‌کنیم تا آخرین پست جا نماند.
-        for item in items[:X_FEED_MAX_ITEMS]:
+        for item in items[:100]:
             if atom:
                 title = get_xml_text(item, ["{http://www.w3.org/2005/Atom}title"])
                 description = get_xml_text(item, [
@@ -592,7 +597,7 @@ def collect_onepiece_news():
         print("[X/RSS] فید معتبر بود اما پست قابل‌استفاده‌ای برنگرداند.", flush=True)
 
     print(f"[X/RSS] مجموع پست‌های قابل‌استفاده: {len(all_news)}", flush=True)
-    return all_news[:X_FEED_MAX_ITEMS]
+    return all_news[:100]
 
 
 def load_news_history():
@@ -913,6 +918,415 @@ def main():
                 )
 
         time.sleep(20)
+
+
+
+
+# =====================================================================
+# سامانه چندمنبعی خبر + بازبینی دو ساعته + دیتابیس پایدار PostgreSQL
+# =====================================================================
+
+REVIEW_CHAT_ID = os.environ.get("REVIEW_CHAT_ID", "").strip()
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+# شناسه عددی ادمین‌های مجاز برای اجرای دستور در گفت‌وگوی خصوصی با ربات
+ADMIN_USER_IDS = {x.strip() for x in os.environ.get("ADMIN_USER_IDS", "").split(",") if x.strip()}
+TELEGRAM_POLL_SECONDS = 2
+REVIEW_HOURS = 2
+MAX_ITEMS_PER_SOURCE = 100
+
+NEWS_SOURCES = [
+    {
+        "key": "hollywood",
+        "name": "فیلم و سریال",
+        "account": "DiscussingFilm",
+        "time": "09:00",
+        "hashtags": "#اخبار_فیلم #اخبار_سریال #هالیوود",
+        "heading": "🎬 اخبار فیلم و سریال",
+    },
+    {
+        "key": "onepiece",
+        "name": "وان‌پیس",
+        "account": "pewpiece",
+        "time": "13:00",
+        "hashtags": "#اخبار_وان_پیس #وان_پیس #انیمه",
+        "heading": "🏴‍☠️ اخبار روز وان‌پیس",
+    },
+    {
+        "key": "anime",
+        "name": "انیمه",
+        "account": "Crunchyroll",
+        "time": "18:00",
+        "hashtags": "#اخبار_انیمه #انیمه",
+        "heading": "🎌 اخبار انیمه",
+    },
+]
+
+
+def db_connect():
+    if not DATABASE_URL:
+        raise RuntimeError(
+            "DATABASE_URL تنظیم نشده است. برای ماندگاری حافظه روی Render Free "
+            "باید یک PostgreSQL رایگان (مثلاً Neon یا Supabase) بسازی و آدرس اتصال را در Render قرار بدهی."
+        )
+    if psycopg is None:
+        raise RuntimeError("کتابخانه psycopg نصب نیست؛ psycopg[binary] را به requirements.txt اضافه کن.")
+    return psycopg.connect(DATABASE_URL, connect_timeout=15)
+
+
+def db_init():
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS news_seen (
+                    source_key TEXT NOT NULL,
+                    post_url TEXT NOT NULL,
+                    published_at TIMESTAMPTZ,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (source_key, post_url)
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS news_pending (
+                    id BIGSERIAL PRIMARY KEY,
+                    source_key TEXT NOT NULL,
+                    post_url TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    image_urls JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    video_url TEXT NOT NULL DEFAULT '',
+                    review_chat_id TEXT NOT NULL,
+                    review_message_id BIGINT,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    publish_at TIMESTAMPTZ NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    UNIQUE(source_key, post_url)
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS bot_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+            """)
+        conn.commit()
+    print("[DB] جداول PostgreSQL آماده‌اند.", flush=True)
+
+
+def db_is_seen(source_key, post_url):
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM news_seen WHERE source_key=%s AND post_url=%s", (source_key, post_url))
+            return cur.fetchone() is not None
+
+
+def db_add_seen(source_key, item):
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO news_seen(source_key, post_url, published_at) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING",
+                (source_key, item["link"], parse_feed_date(item.get("published"))),
+            )
+        conn.commit()
+
+
+def db_save_pending(source, item, title, body, review_message_id):
+    publish_at = datetime.now(timezone.utc) + timedelta(hours=REVIEW_HOURS)
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO news_pending
+                (source_key, post_url, title, body, image_urls, video_url,
+                 review_chat_id, review_message_id, publish_at)
+                VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s)
+                ON CONFLICT(source_key, post_url) DO NOTHING
+                RETURNING id
+            """, (
+                source["key"], item["link"], title, body,
+                json.dumps(item.get("image_urls", [])), item.get("video_url", ""),
+                str(REVIEW_CHAT_ID), review_message_id, publish_at,
+            ))
+            row = cur.fetchone()
+        conn.commit()
+    return row[0] if row else None
+
+
+def db_update_pending_text(review_message_id, corrected_text):
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE news_pending SET body=%s
+                WHERE review_chat_id=%s AND review_message_id=%s AND status='pending'
+                RETURNING id
+            """, (corrected_text.strip(), str(REVIEW_CHAT_ID), review_message_id))
+            row = cur.fetchone()
+        conn.commit()
+    return bool(row)
+
+
+def db_get_due_pending():
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT id, source_key, post_url, title, body, image_urls, video_url
+                FROM news_pending
+                WHERE status='pending' AND publish_at <= NOW()
+                ORDER BY publish_at ASC, id ASC
+                LIMIT 30
+            """)
+            return cur.fetchall()
+
+
+def db_mark_pending_done(row_id, status="published"):
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE news_pending SET status=%s WHERE id=%s AND status='pending'", (status, row_id))
+        conn.commit()
+
+
+def db_get_state(key, default="0"):
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT value FROM bot_state WHERE key=%s", (key,))
+            row = cur.fetchone()
+            return row[0] if row else default
+
+
+def db_set_state(key, value):
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO bot_state(key,value) VALUES(%s,%s)
+                ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value
+            """, (key, str(value)))
+        conn.commit()
+
+
+def fetch_source_news(source):
+    global X_ACCOUNT, X_FEED_PATH
+    X_ACCOUNT = source["account"]
+    X_FEED_PATH = f"/twitter/user/{X_ACCOUNT}/exclude_replies"
+    all_items = []
+    for instance in RSSHUB_INSTANCES:
+        url = instance.rstrip("/") + X_FEED_PATH
+        items = fetch_news_from_feed(url)
+        if items is not None:
+            all_items = items
+            break
+    all_items.sort(key=lambda x: x.get("published", ""))
+    return all_items
+
+
+def translate_source_item(source, item):
+    if not GEMINI_KEY:
+        raise RuntimeError("GEMINI_KEY تنظیم نشده است.")
+    published = parse_feed_date(item.get("published"))
+    published_local = published.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y-%m-%d %H:%M") if published else "نامشخص"
+    prompt = f"""
+تو مترجم خبری فارسی برای کانال تلگرام ناکاما ایران هستی.
+دسته خبر: {source['name']}
+حساب منبع: @{source['account']}
+عنوان اصلی: {item['title']}
+متن اصلی پست: {item['description']}
+زمان انتشار: {published_local}
+
+متن را دقیق و روان به فارسی ترجمه کن. چیزی اضافه یا حدس نزن. نام افراد، آثار، اعداد و جزئیات را حفظ کن.
+اگر متن فقط تبلیغ، لینک بدون توضیح یا محتوای غیرقابل‌فهم است، NO_VERIFIED_NEWS برگردان.
+خروجی فقط JSON معتبر باشد:
+{{"title":"عنوان فارسی دقیق","summary":"ترجمه فارسی کامل و وفادار متن پست"}}
+""".strip()
+    response = requests.post(
+        GEMINI_URL,
+        headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
+        json={
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048, "responseMimeType": "application/json"},
+        },
+        timeout=120,
+    )
+    raw = _extract_gemini_text(response)
+    parsed = _parse_news_json(raw)
+    if "NO_VERIFIED_NEWS" in raw or parsed is None:
+        return None
+    return parsed
+
+
+def review_message_text(source, item, title, body):
+    link = html.escape(item["link"], quote=True)
+    source_title = e(item.get("title", "پست منبع")[:160])
+    published = parse_feed_date(item.get("published"))
+    date_text = published.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y/%m/%d %H:%M") if published else "نامشخص"
+    return (
+        f"📝 <b>بازبینی خبر | {e(source['name'])}</b>\n\n"
+        f"<b>{e(title)}</b>\n\n{e(body)}\n\n"
+        f"🕒 زمان پست اصلی: {e(date_text)}\n"
+        f"🔗 <a href=\"{link}\">مشاهده پست اصلی (@{e(source['account'])})</a>\n\n"
+        "✏️ برای اصلاح، روی همین پیام Reply بزنید و متن کامل اصلاح‌شده را ارسال کنید.\n"
+        "⏳ در صورت عدم اصلاح، دو ساعت پس از ورود به صف خودکار منتشر می‌شود."
+    )
+
+
+def process_source(source):
+    print(f"[NEWS] بررسی دستی @{source['account']}", flush=True)
+    items = fetch_source_news(source)
+    if not items:
+        print(f"[NEWS] فیدی از @{source['account']} دریافت نشد.", flush=True)
+        return 0
+    processed_count = 0
+    for item in items:
+        if db_is_seen(source["key"], item["link"]):
+            continue
+        # اگر ترجمه یا ارسال به گروه خطا داد، این پست seen نمی‌شود و اجرای بعدی دوباره تلاش می‌کند.
+        translated = translate_source_item(source, item)
+        if translated is None:
+            print(f"[NEWS] محتوای قابل ترجمه نبود؛ از صف انتشار رد شد: {item['link']}", flush=True)
+            db_add_seen(source["key"], item)
+            continue
+        review_text = review_message_text(source, item, translated["title"], translated["summary"])
+        sent = tg(
+            "sendMessage", chat_id=REVIEW_CHAT_ID, text=review_text,
+            parse_mode="HTML", disable_web_page_preview=False,
+        )
+        if not sent or not sent.get("ok"):
+            raise RuntimeError("ارسال خبر به گروه بازبینی ناموفق بود؛ شناسه خبر ذخیره نشد.")
+        review_id = sent["result"]["message_id"]
+        db_save_pending(source, item, translated["title"], translated["summary"], review_id)
+        db_add_seen(source["key"], item)
+        processed_count += 1
+        print(f"[NEWS] خبر @{source['account']} به گروه بازبینی رفت؛ پیام {review_id}", flush=True)
+    return processed_count
+
+
+def publish_due_news():
+    for row in db_get_due_pending():
+        row_id, source_key, post_url, title, body, image_urls, video_url = row
+        source = next((x for x in NEWS_SOURCES if x["key"] == source_key), None)
+        if source is None:
+            db_mark_pending_done(row_id, "error")
+            continue
+        link = html.escape(post_url, quote=True)
+        caption = f"{source['heading']}\n\n<b>{e(title)}</b>\n\n{e(body)}"
+        followup = f'🔗 <b>منبع:</b> <a href="{link}">@{e(source["account"])}</a>' + footer(source["hashtags"])
+        full_text = caption + "\n\n" + followup
+        result = send_news_with_images(
+            caption, image_urls or [], full_text, followup, video_url=video_url or ""
+        )
+        if result and result.get("ok"):
+            db_mark_pending_done(row_id, "published")
+            print(f"[AUTO-PUBLISH] خبر {row_id} منتشر شد.", flush=True)
+        else:
+            print(f"[AUTO-PUBLISH] انتشار خبر {row_id} ناموفق بود؛ در صف باقی می‌ماند.", flush=True)
+
+
+def handle_telegram_updates():
+    """دریافت فرمان‌های دستی و اصلاحات Reply در گروه بازبینی."""
+    offset = int(db_get_state("telegram_update_offset", "0"))
+    command_sources = {f"/{x['key']}": x for x in NEWS_SOURCES}
+    while True:
+        try:
+            response = requests.get(
+                f"{API}/getUpdates",
+                params={"offset": offset, "timeout": 20, "allowed_updates": json.dumps(["message"])},
+                timeout=30,
+            )
+            data = response.json()
+            if not data.get("ok"):
+                time.sleep(5)
+                continue
+            for update in data.get("result", []):
+                offset = update["update_id"] + 1
+                db_set_state("telegram_update_offset", offset)
+                message = update.get("message")
+                if not message:
+                    continue
+
+                chat = message.get("chat", {})
+                chat_id = str(chat.get("id", ""))
+                sender_id = str(message.get("from", {}).get("id", ""))
+                text_value = (message.get("text") or "").strip()
+                reply = message.get("reply_to_message")
+
+                # فرمان‌ها در گروه بازبینی یا گفت‌وگوی خصوصی ادمین‌های مجاز پذیرفته می‌شوند.
+                if text_value.startswith("/"):
+                    command = text_value.split()[0].split("@")[0].lower()
+                    is_review_group = chat_id == str(REVIEW_CHAT_ID)
+                    is_authorized_private = chat.get("type") == "private" and sender_id in ADMIN_USER_IDS
+                    if command in command_sources:
+                        if not (is_review_group or is_authorized_private):
+                            tg("sendMessage", chat_id=chat_id, text="⛔ اجازه اجرای این دستور را نداری.")
+                            continue
+                        source = command_sources[command]
+                        tg("sendMessage", chat_id=chat_id, text=f"🔎 بررسی {source['name']} از @{source['account']} شروع شد...")
+                        try:
+                            count = process_source(source)
+                            if count:
+                                result_text = f"✅ بررسی تمام شد. {count} پست جدید پردازش شد و موارد قابل انتشار به گروه بازبینی رفتند."
+                            else:
+                                result_text = "ℹ️ بررسی تمام شد؛ پست جدیدی برای پردازش پیدا نشد."
+                            tg("sendMessage", chat_id=chat_id, text=result_text)
+                        except Exception as ex:
+                            print(f"[COMMAND ERROR] {command}: {ex}", flush=True)
+                            tg("sendMessage", chat_id=chat_id, text="❌ هنگام بررسی منبع خطایی رخ داد. لاگ Render را بررسی کن.")
+                        continue
+
+                # اصلاح متن خبر با Reply به پیام اصلی ربات در گروه بازبینی
+                corrected = message.get("text") or message.get("caption")
+                if chat_id == str(REVIEW_CHAT_ID) and reply and corrected:
+                    if db_update_pending_text(reply.get("message_id"), corrected):
+                        tg("sendMessage", chat_id=REVIEW_CHAT_ID, text="✅ اصلاح ثبت شد. نسخه اصلاح‌شده پس از پایان مهلت منتشر می‌شود.", reply_to_message_id=message["message_id"])
+            time.sleep(1)
+        except Exception as ex:
+            print(f"[UPDATE POLL] {ex}", flush=True)
+            time.sleep(5)
+
+
+
+def main():
+    if not TOKEN:
+        raise RuntimeError("BOT_TOKEN در Environment Variables تنظیم نشده است.")
+    if not REVIEW_CHAT_ID:
+        raise RuntimeError("REVIEW_CHAT_ID گروه خصوصی بازبینی در Render تنظیم نشده است.")
+    if not GEMINI_KEY:
+        raise RuntimeError("GEMINI_KEY در Environment Variables تنظیم نشده است.")
+
+    db_init()
+    start_web_server()
+    print("ربات چندمنبعی ناکاما ایران روشن شد.", flush=True)
+    print("بررسی خبرها فقط با فرمان‌های /anime، /hollywood و /onepiece انجام می‌شود.", flush=True)
+
+    threading.Thread(target=handle_telegram_updates, daemon=True).start()
+
+    # تست اولیه قدیمی عمداً غیرفعال است تا با هر Restart خبر آزمایشی نفرستد.
+    if TEST_ON_START:
+        print("[INFO] TEST_ON_START در این نسخه نادیده گرفته می‌شود؛ تست خبر فقط با اجرای دستی انجام شود.", flush=True)
+
+    while True:
+        try:
+            # بررسی منابع فقط با فرمان تلگرام انجام می‌شود؛ انتشار خبرهای سررسیدشده همچنان خودکار است.
+            publish_due_news()
+            # حفظ زمان‌بندی‌های قبلی محتوای ثابت
+            now = datetime.now(ZoneInfo(TIMEZONE))
+            today = now.strftime("%Y-%m-%d")
+            current_time = now.strftime("%H:%M")
+            if not hasattr(main, "done"):
+                main.done = set()
+            main.done = {x for x in main.done if x[0] == today}
+            old_schedule = {
+                TIMES["onepiece"]: post_onepiece,
+                TIMES["anime"]: post_anime,
+                TIMES["movies"]: post_movies,
+                TIMES["watch"]: post_watch,
+                TIMES["quiz"]: post_quiz,
+                TIMES["poll"]: post_poll,
+            }
+            # خبرها فقط با فرمان دستی اجرا می‌شوند؛ پس زمان‌بندی محتوای ثابت قبلی بدون تداخل حفظ می‌شود.
+            if current_time in old_schedule:
+                marker = (today, current_time)
+                if marker not in main.done:
+                    main.done.add(marker)
+                    old_schedule[current_time]()
+        except Exception as ex:
+            print(f"[MAIN LOOP] {ex}", flush=True)
+        time.sleep(15)
 
 
 if __name__ == "__main__":
