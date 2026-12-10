@@ -51,7 +51,7 @@ TEST = False
 
 # برای تست اولیه یک بار روی Render، پس از تست موفق خالی‌اش کنید.
 # گزینه‌ها: "onepiece", "onepiece_news", "anime", "movies", "quiz", "poll" یا ""
-TEST_ON_START = ""
+TEST_ON_START = "onepiece_news"
 
 # اخبار روز وان‌پیس
 ONEPIECE_NEWS_ENABLED = True
@@ -740,7 +740,7 @@ def generate_onepiece_news():
                 "contents": [{"parts": [{"text": instruction}]}],
                 "generationConfig": {
                     "temperature": 0.2,
-                    "maxOutputTokens": 3000,
+                    "maxOutputTokens": 2048,
                     "responseMimeType": "application/json",
                 },
             },
@@ -1225,8 +1225,24 @@ def process_source(source):
     if not items:
         print(f"[NEWS] فیدی از @{source['account']} دریافت نشد.", flush=True)
         return 0
-    processed_count = 0
+
+    # فقط پست‌هایی بررسی شوند که تاریخ انتشارشان در منطقه زمانی تهران،
+    # با تاریخ امروز برابر است. این فیلتر در هر بار اجرای دستور دوباره اعمال می‌شود.
+    today_tehran = datetime.now(ZoneInfo(TIMEZONE)).date()
+    today_items = []
     for item in items:
+        published = parse_feed_date(item.get("published"))
+        if published and published.astimezone(ZoneInfo(TIMEZONE)).date() == today_tehran:
+            today_items.append(item)
+
+    print(
+        f"[NEWS] تاریخ مبنا: {today_tehran.isoformat()} ({TIMEZONE})؛ "
+        f"{len(today_items)} پست از {len(items)} پست فید مربوط به امروز است.",
+        flush=True,
+    )
+
+    processed_count = 0
+    for item in today_items:
         if db_is_seen(source["key"], item["link"]):
             continue
         # اگر ترجمه یا ارسال به گروه خطا داد، این پست seen نمی‌شود و اجرای بعدی دوباره تلاش می‌کند.
