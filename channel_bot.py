@@ -31,6 +31,13 @@ GEMINI_KEY = os.environ.get("GEMINI_KEY", "").strip()
 SAMBANOVA_API_KEY = os.environ.get("SAMBANOVA_API_KEY", "").strip()
 SAMBANOVA_MODEL = os.environ.get("SAMBANOVA_MODEL", "gemma-4-31B-it").strip()
 SAMBANOVA_URL = "https://api.sambanova.ai/v1/chat/completions"
+CLOUDFLARE_API_TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+CLOUDFLARE_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+CLOUDFLARE_MODEL = os.environ.get("CLOUDFLARE_MODEL", "@cf/meta/llama-3.1-8b-instruct").strip()
+CLOUDFLARE_URL = (
+    f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1/chat/completions"
+    if CLOUDFLARE_ACCOUNT_ID else ""
+)
 
 CHANNEL = "@nakama_iran"
 CHANNEL_NAME = "Nakama_Iran"
@@ -445,6 +452,9 @@ GEMINI_429_COOLDOWN_SECONDS = 300  # فقط در خطای نامشخص؛ RPM/RPD
 SAMBANOVA_MIN_REQUEST_INTERVAL = 3
 SAMBANOVA_LAST_REQUEST_AT = 0.0
 SAMBANOVA_REQUEST_LOCK = threading.Lock()
+CLOUDFLARE_MIN_REQUEST_INTERVAL = 3
+CLOUDFLARE_LAST_REQUEST_AT = 0.0
+CLOUDFLARE_REQUEST_LOCK = threading.Lock()
 GEMINI_REQUEST_LOCK = threading.Lock()
 GEMINI_LAST_REQUEST_AT = 0.0
 
@@ -790,6 +800,56 @@ def sambanova_request(prompt):
         raise RuntimeError("SambaNova پاسخ متنی قابل‌استفاده‌ای برنگرداند.")
 
 
+def cloudflare_request(prompt):
+    """درخواست Cloudflare Workers AI از endpoint سازگار با OpenAI."""
+    global CLOUDFLARE_LAST_REQUEST_AT
+    if not CLOUDFLARE_API_TOKEN:
+        raise RuntimeError("CLOUDFLARE_API_TOKEN در Environment Variables تنظیم نشده است.")
+    if not CLOUDFLARE_ACCOUNT_ID:
+        raise RuntimeError("CLOUDFLARE_ACCOUNT_ID در Environment Variables تنظیم نشده است.")
+
+    pause_until = float(db_get_state("cloudflare_pause_until", "0") or 0)
+    if pause_until > time.time():
+        remaining = int(pause_until - time.time())
+        raise AIQuotaError(f"Cloudflare موقتاً متوقف است؛ حدود {remaining // 60 + 1} دقیقه دیگر.")
+
+    with CLOUDFLARE_REQUEST_LOCK:
+        wait_for = CLOUDFLARE_MIN_REQUEST_INTERVAL - (time.monotonic() - CLOUDFLARE_LAST_REQUEST_AT)
+        if wait_for > 0:
+            time.sleep(wait_for)
+        CLOUDFLARE_LAST_REQUEST_AT = time.monotonic()
+        response = requests.post(
+            CLOUDFLARE_URL,
+            headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}", "Content-Type": "application/json"},
+            json={
+                "model": CLOUDFLARE_MODEL,
+                "messages": [
+                    {"role": "system", "content": "Return only valid JSON with keys title and summary. Do not use markdown."},
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0.2,
+                "max_tokens": 2048,
+                "stream": False,
+            },
+            timeout=120,
+        )
+
+    if response.status_code == 429:
+        retry_after = _retry_after_seconds(response) or 60
+        db_set_state("cloudflare_pause_until", str(time.time() + retry_after))
+        raise AIQuotaError(f"Cloudflare Workers AI HTTP 429؛ تا {retry_after} ثانیه مکث. {response.text[:220]}")
+    if response.status_code in (500, 502, 503, 504):
+        raise RuntimeError(f"Cloudflare Workers AI موقتاً در دسترس نیست (HTTP {response.status_code}): {response.text[:300]}")
+    if not response.ok:
+        raise RuntimeError(f"Cloudflare Workers AI HTTP {response.status_code}: {response.text[:500]}")
+
+    data = response.json()
+    try:
+        return data["choices"][0]["message"]["content"].strip()
+    except (KeyError, IndexError, TypeError, AttributeError):
+        raise RuntimeError(f"Cloudflare پاسخ متنی قابل‌استفاده‌ای برنگرداند: {str(data)[:400]}")
+
+
 def translate_source_item(source, item, provider="gemini"):
     published = parse_feed_date(item.get("published"))
     published_local = published.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y-%m-%d %H:%M") if published else "نامشخص"
@@ -808,6 +868,8 @@ def translate_source_item(source, item, provider="gemini"):
 """.strip()
     if provider == "sambanova":
         raw = sambanova_request(prompt)
+    elif provider == "cloudflare":
+        raw = cloudflare_request(prompt)
     elif provider == "gemini":
         if not GEMINI_KEY:
             raise RuntimeError("GEMINI_KEY تنظیم نشده است.")
@@ -1080,6 +1142,7 @@ def ai_choice_keyboard(source_key):
     return {"inline_keyboard": [
         [{"text": "✨ Gemini", "callback_data": f"ai:gemini:{source_key}"}],
         [{"text": "⚡ SambaNova", "callback_data": f"ai:sambanova:{source_key}"}],
+        [{"text": "☁️ Cloudflare AI", "callback_data": f"ai:cloudflare:{source_key}"}],
         [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
     ]}
 
@@ -1280,13 +1343,13 @@ def start_web_server():
 def main():
     if not TOKEN:
         raise RuntimeError("BOT_TOKEN در Environment Variables تنظیم نشده است.")
-    if not GEMINI_KEY and not SAMBANOVA_API_KEY:
-        raise RuntimeError("حداقل یکی از GEMINI_KEY یا SAMBANOVA_API_KEY باید در Environment Variables تنظیم شود.")
+    if not any([GEMINI_KEY, SAMBANOVA_API_KEY, (CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID)]):
+        raise RuntimeError("حداقل یک ارائه‌دهنده هوش مصنوعی باید تنظیم شود: Gemini، SambaNova یا هر دو متغیر Cloudflare.")
 
     db_init()
     start_web_server()
     print("ربات خبری ناکاما ایران روشن شد؛ فقط قابلیت‌های خبری و هوش مصنوعی فعال‌اند.", flush=True)
-    print("پنل شیشه‌ای با انتخاب Gemini/SambaNova؛ فقط یک خبرِ امروز در هر درخواست و انتشار با تأیید ادمین.", flush=True)
+    print("پنل شیشه‌ای با انتخاب Gemini/SambaNova/Cloudflare Workers AI؛ فقط یک خبرِ امروز در هر درخواست و انتشار با تأیید ادمین.", flush=True)
 
     threading.Thread(target=handle_telegram_updates, daemon=True).start()
 
