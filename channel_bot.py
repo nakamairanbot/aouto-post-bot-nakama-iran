@@ -57,7 +57,7 @@ X_FEED_MAX_ITEMS = 1
 
 # فعلاً فقط همین حساب X منبع خبر است.
 # RSSHub پست‌های عمومی X را به RSS تبدیل می‌کند؛ سایت‌های خبری غیرفعال‌اند.
-X_ACCOUNT = "0nePieceNews_"  # حرف اول نام کاربری عدد صفر است.
+X_ACCOUNT = "pewpiece"  # منبع فعلی اخبار: @pewpiece
 # چند نمونه عمومی RSSHub؛ اگر یکی در دسترس نبود، بعدی امتحان می‌شود.
 # این‌ها فقط آینه‌های یک منبع‌اند؛ تنها حساب خبری همان X_ACCOUNT است.
 RSSHUB_INSTANCES = [
@@ -146,30 +146,34 @@ def send_photo(url, caption=""):
     )
 
 
-def send_news_with_images(caption, image_urls, fallback_text, followup_text):
-    """ارسال خبر، تاریخ، منبع و پاورقی در یک پست تصویری تا سقف کپشن تلگرام."""
+def send_news_with_images(caption, image_urls, fallback_text, followup_text, video_url=""):
+    """ویدیو یا عکس را با URL مستقیم به تلگرام می‌فرستد؛ Render فایل رسانه را دانلود نمی‌کند."""
     image_urls = list(dict.fromkeys(image_urls or []))[:10]
-    if not image_urls:
+
+    if not video_url and not image_urls:
         return send_text(fallback_text)
 
-    # تا وقتی کپشن از محدودیت تلگرام بیشتر نشده، همه اطلاعات در همان پست عکس می‌آیند.
     full_caption = f"{caption}\n\n{followup_text}".strip()
-    if len(full_caption) <= 1024:
-        caption_to_send = full_caption
-        send_followup = False
-    else:
-        # برای متن‌های بلندتر، کپشن را ناقص نمی‌کنیم و پیام منبع جداگانه می‌ماند.
-        caption_to_send = caption
-        send_followup = True
+    caption_to_send = full_caption if len(full_caption) <= 1024 else caption[:1024]
+    send_followup = len(full_caption) > 1024
 
-    if len(image_urls) == 1:
+    if video_url:
+        result = tg(
+            "sendVideo",
+            chat_id=CHANNEL,
+            video=video_url,
+            caption=caption_to_send,
+            parse_mode="HTML",
+            supports_streaming=True,
+        )
+    elif len(image_urls) == 1:
         result = send_photo(image_urls[0], caption_to_send)
     else:
         media = []
         for index, image_url in enumerate(image_urls):
             item = {"type": "photo", "media": image_url}
             if index == 0:
-                item["caption"] = caption_to_send[:1024]
+                item["caption"] = caption_to_send
                 item["parse_mode"] = "HTML"
             media.append(item)
         result = tg("sendMediaGroup", chat_id=CHANNEL, media=media)
@@ -178,13 +182,10 @@ def send_news_with_images(caption, image_urls, fallback_text, followup_text):
         if send_followup:
             followup_result = send_text(followup_text)
             if not followup_result or not followup_result.get("ok"):
-                print(
-                    "[هشدار] عکس ارسال شد اما پیام منبع/پاورقی ارسال نشد.",
-                    flush=True,
-                )
+                print("[هشدار] رسانه ارسال شد اما پیام منبع/پاورقی ارسال نشد.", flush=True)
         return result
 
-    print("[هشدار] ارسال عکس ناموفق بود؛ خبر کامل به‌صورت متنی ارسال می‌شود.", flush=True)
+    print("[هشدار] ارسال رسانه ناموفق بود؛ متن کامل به‌صورت متنی ارسال می‌شود.", flush=True)
     return send_text(fallback_text)
 
 
@@ -418,7 +419,7 @@ def extract_tweet_images(item, description):
         url = url.strip()
         if not url.startswith("https://"):
             continue
-        if "pbs.twimg.com/media/" not in url and "video.twimg.com/" not in url:
+        if "pbs.twimg.com/media/" not in url:
             continue
         # برای عکس‌های X نسخه اصلی/بزرگ را درخواست می‌کنیم.
         url = re.sub(r"([?&])name=(?:small|medium|thumb)", r"\1name=large", url)
@@ -426,6 +427,37 @@ def extract_tweet_images(item, description):
             seen.add(url)
             result.append(url)
     return result[:10]
+
+
+def extract_tweet_video(item, description):
+    """آدرس مستقیم MP4 توییت را استخراج می‌کند؛ فایل ویدیو روی Render دانلود نمی‌شود."""
+    candidates = []
+    decoded = html.unescape(description or "")
+
+    # ویدیوهای توییتر معمولاً از دامنه video.twimg.com ارائه می‌شوند.
+    candidates.extend(re.findall(
+        r"https://video\.twimg\.com/[^\s\"'<>]+?\.mp4(?:\?[^\s\"'<>]*)?",
+        decoded,
+        flags=re.IGNORECASE,
+    ))
+    candidates.extend(re.findall(
+        r"(?:src|href)=[\"']([^\"']*video\.twimg\.com/[^\"']+?\.mp4(?:\?[^\"']*)?)[\"']",
+        decoded,
+        flags=re.IGNORECASE,
+    ))
+
+    # بعضی فیدها URL ویدیو را در تگ‌های enclosure/content می‌گذارند.
+    for element in item.iter():
+        media_url = element.attrib.get("url") or element.attrib.get("href")
+        media_type = element.attrib.get("type", "").lower()
+        if media_url and ("video" in media_type or "video.twimg.com/" in media_url):
+            candidates.append(media_url)
+
+    for url in candidates:
+        url = html.unescape(url).strip()
+        if url.startswith("https://video.twimg.com/") and ".mp4" in url.lower():
+            return url
+    return ""
 
 
 def fetch_news_from_feed(feed_url):
@@ -511,12 +543,14 @@ def fetch_news_from_feed(feed_url):
                 "published": published.isoformat(),
                 "source": "X @" + X_ACCOUNT,
                 "image_urls": extract_tweet_images(item, description),
+                "video_url": extract_tweet_video(item, description),
             })
 
         results.sort(key=lambda item: item["published"], reverse=True)
         print(
             f"[X/RSS] {feed_url.split('/')[2]} -> {len(results)} پست قابل‌استفاده؛ "
-            f"{sum(len(x.get('image_urls', [])) for x in results)} تصویر شناسایی شد.",
+            f"{sum(len(x.get('image_urls', [])) for x in results)} تصویر و "
+            f"{sum(bool(x.get('video_url')) for x in results)} ویدیو شناسایی شد.",
             flush=True,
         )
         return results
@@ -630,17 +664,10 @@ def _parse_news_json(raw):
     if not title or not body:
         return None
 
-    # خروجی باید یک خبر کامل باشد، نه تیتر یا جمله نیمه‌کاره.
-    sentences = [x for x in re.split(r"(?<=[.!؟])\s+", body) if x.strip()]
-    if len(title) < 12 or len(title) > 130:
+    # متن توییت ممکن است کوتاه باشد؛ ترجمه را به‌خاطر کوتاهی رد نمی‌کنیم.
+    if not title or len(title) > 160:
         return None
-    if len(body) < 220 or len(body) > 1000:
-        return None
-    if not 3 <= len(sentences) <= 6:
-        return None
-    if body[-1] not in ".!?؟»”\"'":
-        return None
-    if re.search(r"(?:\.\.\.|…|\b(?:و|اما|که|برای|از|با))\s*$", body):
+    if len(body) < 8 or len(body) > 1800:
         return None
     return {"title": title, "summary": body}
 
@@ -682,20 +709,19 @@ def generate_onepiece_news():
     )
 
     prompt = f"""
-تو دبیر و ویراستار اخبار فارسی کانال ناکاما ایران هستی.
-فقط بر اساس اطلاعات همین منبع خبر بنویس. متن منبع:
+تو مترجم فارسی پست‌های حساب X برای کانال ناکاما ایران هستی.
+متن منبع را به فارسی روان و دقیق ترجمه کن؛ آن را خلاصه نکن و اطلاعاتی به آن اضافه نکن.
+متن منبع:
 {source_text}
 
 قواعد قطعی:
-- فقط همین یک خبر را پوشش بده؛ خبر دیگری را ترکیب نکن.
-- هیچ واقعیت، نقل‌قول، عدد، تاریخ، واکنش یا جزئیاتی که در متن منبع نیست اضافه نکن.
-- اگر منبع برای توضیح دقیق کافی نیست، مقدار هر دو فیلد را با NO_VERIFIED_NEWS برگردان.
-- تیتر فارسی روشن، جذاب و دقیق باشد؛ اغراق و کلیک‌بیت ممنوع.
-- خلاصه فارسی روان و حرفه‌ای در ۳ تا ۵ جمله کامل بنویس؛ حدود ۲۵۰ تا ۵۰۰ نویسه.
-- خبر را به زبان خودت بازنویسی کن، ترجمه تحت‌اللفظی نکن.
-- ابهام منبع را به‌عنوان واقعیت قطعی بیان نکن.
+- فقط محتوای خود پست را ترجمه کن؛ نام‌ها، عددها، لینک‌ها و جزئیات را حفظ کن.
+- اگر بخشی مبهم یا ناخواناست، حدس نزن.
+- اگر متن منبع صرفاً تبلیغ، لینک بدون توضیح، یا متن غیرقابل‌فهم است، مقدار هر دو فیلد را NO_VERIFIED_NEWS برگردان.
+- عنوان کوتاه و خنثی باشد؛ از خودت خبر یا تیتر ساختگی اضافه نکن.
+- فیلد summary ترجمه کامل متن پست باشد؛ حتی اگر کوتاه است.
 - خروجی فقط یک JSON معتبر با همین ساختار باشد و هیچ متن یا Markdown دیگری نداشته باشد:
-{{"title":"تیتر فارسی","summary":"خلاصه خبر در چند جمله کامل."}}
+{{"title":"ترجمه پست @pewpiece","summary":"ترجمه فارسی متن پست"}}
 """.strip()
 
     def ask_gemini(instruction):
@@ -756,7 +782,8 @@ def post_onepiece_news():
     message = caption + "\n\n" + followup
 
     result = send_news_with_images(
-        caption, source.get("image_urls", []), message, followup
+        caption, source.get("image_urls", []), message, followup,
+        video_url=source.get("video_url", ""),
     )
     if not result or not result.get("ok"):
         raise Exception("ارسال پست اخبار وان‌پیس به تلگرام موفق نبود.")
