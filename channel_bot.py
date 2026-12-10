@@ -33,7 +33,8 @@ SAMBANOVA_MODEL = os.environ.get("SAMBANOVA_MODEL", "gemma-4-31B-it").strip()
 SAMBANOVA_URL = "https://api.sambanova.ai/v1/chat/completions"
 CLOUDFLARE_API_TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
 CLOUDFLARE_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
-CLOUDFLARE_MODEL = os.environ.get("CLOUDFLARE_MODEL", "@cf/meta/llama-3.1-8b-instruct").strip()
+CLOUDFLARE_MODEL = os.environ.get("CLOUDFLARE_MODEL", "@cf/google/gemma-4-26b-a4b-it").strip()
+CLOUDFLARE_FALLBACK_MODEL = "@cf/google/gemma-4-26b-a4b-it"
 CLOUDFLARE_URL = (
     f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1/chat/completions"
     if CLOUDFLARE_ACCOUNT_ID else ""
@@ -787,6 +788,26 @@ def sambanova_request(prompt):
             },
             timeout=120,
         )
+    # مدل‌های قدیمی Cloudflare ممکن است با HTTP 410 از رده خارج شده باشند.
+    # در این حالت بدون نیاز به تغییر Environment Variables یک بار با Gemma 4 امتحان می‌کنیم.
+    if response.status_code == 410 and "deprecated" in response.text.lower() and CLOUDFLARE_MODEL != CLOUDFLARE_FALLBACK_MODEL:
+        print(f"[Cloudflare] مدل {CLOUDFLARE_MODEL} منسوخ شده؛ تلاش مجدد با {CLOUDFLARE_FALLBACK_MODEL}.", flush=True)
+        retry_payload = response.request.body
+        try:
+            import json as _json
+            retry_payload = _json.loads(retry_payload)
+            retry_payload["model"] = CLOUDFLARE_FALLBACK_MODEL
+        except Exception:
+            retry_payload = {"model": CLOUDFLARE_FALLBACK_MODEL, "messages": [
+                {"role": "system", "content": "Return only valid JSON with keys title and summary. Do not use markdown."},
+                {"role": "user", "content": prompt}], "temperature": 0.2, "max_tokens": 2048, "stream": False}
+        response = requests.post(
+            CLOUDFLARE_URL,
+            headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}", "Content-Type": "application/json"},
+            json=retry_payload,
+            timeout=120,
+        )
+
     if response.status_code == 429:
         retry_after = _retry_after_seconds(response) or 60
         db_set_state("sambanova_pause_until", str(time.time() + retry_after))
@@ -831,6 +852,26 @@ def cloudflare_request(prompt):
                 "max_tokens": 2048,
                 "stream": False,
             },
+            timeout=120,
+        )
+
+    # مدل‌های قدیمی Cloudflare ممکن است با HTTP 410 از رده خارج شده باشند.
+    # در این حالت بدون نیاز به تغییر Environment Variables یک بار با Gemma 4 امتحان می‌کنیم.
+    if response.status_code == 410 and "deprecated" in response.text.lower() and CLOUDFLARE_MODEL != CLOUDFLARE_FALLBACK_MODEL:
+        print(f"[Cloudflare] مدل {CLOUDFLARE_MODEL} منسوخ شده؛ تلاش مجدد با {CLOUDFLARE_FALLBACK_MODEL}.", flush=True)
+        retry_payload = response.request.body
+        try:
+            import json as _json
+            retry_payload = _json.loads(retry_payload)
+            retry_payload["model"] = CLOUDFLARE_FALLBACK_MODEL
+        except Exception:
+            retry_payload = {"model": CLOUDFLARE_FALLBACK_MODEL, "messages": [
+                {"role": "system", "content": "Return only valid JSON with keys title and summary. Do not use markdown."},
+                {"role": "user", "content": prompt}], "temperature": 0.2, "max_tokens": 2048, "stream": False}
+        response = requests.post(
+            CLOUDFLARE_URL,
+            headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}", "Content-Type": "application/json"},
+            json=retry_payload,
             timeout=120,
         )
 
