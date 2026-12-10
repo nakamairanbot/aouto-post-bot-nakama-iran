@@ -52,15 +52,23 @@ TEST_ON_START = "onepiece_news"
 ONEPIECE_NEWS_ENABLED = True
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
 ONEPIECE_NEWS_TIME = "10:30"
-NEWS_LOOKBACK_HOURS = 72
 NEWS_MAX_SOURCES = 1
+X_FEED_MAX_ITEMS = 20
 
 # فعلاً فقط همین حساب X منبع خبر است.
 # RSSHub پست‌های عمومی X را به RSS تبدیل می‌کند؛ سایت‌های خبری غیرفعال‌اند.
 X_ACCOUNT = "0nePieceNews_"  # حرف اول نام کاربری عدد صفر است.
-NEWS_FEEDS = [
-    f"https://rsshub.app/twitter/user/{X_ACCOUNT}/exclude_replies",
+# چند نمونه عمومی RSSHub؛ اگر یکی در دسترس نبود، بعدی امتحان می‌شود.
+# این‌ها فقط آینه‌های یک منبع‌اند؛ تنها حساب خبری همان X_ACCOUNT است.
+RSSHUB_INSTANCES = [
+    "https://rsshub.app",
+    "https://rsshub.rssforever.com",
+    "https://hub.slarker.me",
+    "https://rsshub.pseudoyu.com",
+    "https://rsshub.rss.tips",
+    "https://rss.owo.nz",
 ]
+X_FEED_PATH = f"/twitter/user/{X_ACCOUNT}/exclude_replies"
 
 # جلوگیری از انتشار دوباره همان خبر در اجراهای بعدی
 NEWS_HISTORY_FILE = "posted_news.json"
@@ -415,27 +423,42 @@ def extract_tweet_images(item, description):
 
 
 def fetch_news_from_feed(feed_url):
-    """دریافت پست‌های حساب X از RSSHub؛ فایل رسانه روی سرور Render دانلود نمی‌شود."""
+    """دریافت پست‌های حساب X از یک نمونه RSSHub؛ بدون دانلود فایل عکس روی Render."""
     try:
         response = requests.get(
             feed_url,
-            headers={"User-Agent": "NakamaIranNewsBot/1.0"},
-            timeout=30,
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; NakamaIranNewsBot/1.0)",
+                "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
+            },
+            timeout=18,
+            allow_redirects=True,
         )
         response.raise_for_status()
-        root = ET.fromstring(response.content)
 
+        # بعضی نمونه‌ها مسیر ناموجود را به صفحه 404 گوگل هدایت می‌کنند.
+        if "google.com/404" in response.url or "google.com" in response.url:
+            raise Exception(f"به صفحه خطای گوگل هدایت شد: {response.url}")
+
+        body_start = response.text[:500].lower()
+        if "<html" in body_start or "<!doctype html" in body_start:
+            raise Exception("به‌جای RSS، صفحه HTML دریافت شد.")
+
+        root = ET.fromstring(response.content)
         items = root.findall(".//item")
         atom = False
         if not items:
             items = root.findall(".//{http://www.w3.org/2005/Atom}entry")
             atom = True
+        if not items:
+            raise Exception("پاسخ دریافت شد اما هیچ آیتم RSS/Atom نداشت.")
 
         now = datetime.now(timezone.utc)
-        cutoff = now - timedelta(hours=NEWS_LOOKBACK_HOURS)
         results = []
 
-        for item in items:
+        # فید معمولاً از جدیدترین به قدیمی‌ترین مرتب است؛ با این حال
+        # پایین‌تر همه موارد تاریخ‌دار را مرتب می‌کنیم تا آخرین پست جا نماند.
+        for item in items[:X_FEED_MAX_ITEMS]:
             if atom:
                 title = get_xml_text(item, ["{http://www.w3.org/2005/Atom}title"])
                 description = get_xml_text(item, [
@@ -464,15 +487,14 @@ def fetch_news_from_feed(feed_url):
             published = parse_feed_date(date_text)
             if not title or not link or not published:
                 continue
-            if not cutoff <= published <= now:
+            # محدودیت ۷۲ ساعته حذف شده؛ آخرین پست حتی اگر قدیمی‌تر باشد قابل دریافت است.
+            if published > now + timedelta(minutes=10):
                 continue
 
             title_clean = clean_html(title)
             description_clean = clean_html(description)
-            # در بعضی خروجی‌های RSSHub متن توییت فقط در title قرار می‌گیرد.
             if len(description_clean) < len(title_clean):
                 description_clean = title_clean
-            # پست‌های این حساب از قبل موضوعی‌اند؛ متن کوتاه هم برای Gemini فرستاده می‌شود.
             if len(description_clean.strip()) < 25:
                 continue
 
@@ -485,32 +507,52 @@ def fetch_news_from_feed(feed_url):
                 "image_urls": extract_tweet_images(item, description),
             })
 
+        results.sort(key=lambda item: item["published"], reverse=True)
         print(
-            f"[X/RSS] @{X_ACCOUNT} -> {len(results)} پست تازه؛ "
+            f"[X/RSS] {feed_url.split('/')[2]} -> {len(results)} پست قابل‌استفاده؛ "
             f"{sum(len(x.get('image_urls', [])) for x in results)} تصویر شناسایی شد.",
             flush=True,
         )
         return results
 
     except Exception as ex:
-        print(f"[خطای X/RSSHub] دریافت پست‌های @{X_ACCOUNT} ناموفق بود: {ex}", flush=True)
-        return []
+        print(f"[خطای X/RSSHub] {feed_url}: {ex}", flush=True)
+        return None
+
 
 def collect_onepiece_news():
-    """پست‌های حساب X را می‌گیرد، تکراری‌ها را حذف و مرتب می‌کند."""
+    """نمونه‌های RSSHub را به‌ترتیب امتحان می‌کند و آخرین پست‌های حساب را برمی‌گرداند."""
     all_news = []
     seen = set()
+    working_instances = 0
 
-    for feed_url in NEWS_FEEDS:
-        for item in fetch_news_from_feed(feed_url):
+    for instance in RSSHUB_INSTANCES:
+        feed_url = instance.rstrip("/") + X_FEED_PATH
+        items = fetch_news_from_feed(feed_url)
+        if items is None:
+            continue
+        working_instances += 1
+        for item in items:
             link = item["link"]
             if link not in seen:
                 seen.add(link)
                 all_news.append(item)
+        # اگر یک نمونه فید معتبر و دارای پست ارائه کرد، برای کاهش درخواست‌ها متوقف شو.
+        if items:
+            break
 
     all_news.sort(key=lambda item: item["published"], reverse=True)
-    print(f"[X/RSS] مجموع پست‌های مرتبط: {len(all_news)}", flush=True)
-    return all_news[:15]
+    if working_instances == 0:
+        print(
+            "[X/RSS] همه نمونه‌های RSSHub ناموفق بودند. احتمالاً مسیر X به احراز هویت "
+            "TWITTER_AUTH_TOKEN نیاز دارد یا نمونه‌ها دسترسی X ندارند.",
+            flush=True,
+        )
+    elif not all_news:
+        print("[X/RSS] فید معتبر بود اما پست قابل‌استفاده‌ای برنگرداند.", flush=True)
+
+    print(f"[X/RSS] مجموع پست‌های قابل‌استفاده: {len(all_news)}", flush=True)
+    return all_news[:X_FEED_MAX_ITEMS]
 
 
 def load_news_history():
@@ -599,14 +641,13 @@ def generate_onepiece_news():
         print("[اخبار وان‌پیس] پست‌های X قبلاً منتشر شده‌اند؛ پست تکراری ارسال نمی‌شود.", flush=True)
         return None
 
-    # اولویت با تازه‌ترین پست است؛ برای جلوگیری از خبرسازی، پست‌های خیلی کوتاه رد می‌شوند.
-    selected = next(
-        (item for item in fresh_news if len(item.get("description", "")) >= 80),
-        None,
-    )
-    if selected is None:
-        print("[اخبار وان‌پیس] متن پست‌های X برای نوشتن خبر کامل کافی نیست؛ انتشار لغو شد.", flush=True)
+    # جدیدترین پست منتشرنشده انتخاب می‌شود؛ محدودیت ۷۲ ساعت یا انتخاب پست قدیمی‌تر نداریم.
+    selected = fresh_news[0]
+    if len(selected.get("description", "").strip()) < 25:
+        print("[اخبار وان‌پیس] آخرین پست متن کافی ندارد؛ برای جلوگیری از خبرسازی منتشر نشد.", flush=True)
         return None
+    if len(selected.get("description", "")) < 80:
+        print("[اخبار وان‌پیس] آخرین پست کوتاه است؛ Gemini فقط در صورت کفایت اطلاعات اجازه انتشار دارد.", flush=True)
 
     published = parse_feed_date(selected.get("published"))
     published_text = (
