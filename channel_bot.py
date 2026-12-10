@@ -925,6 +925,7 @@ REVIEW_HOURS = 2
 MAX_ITEMS_PER_SOURCE = 2
 GEMINI_MAX_ATTEMPTS = 2
 GEMINI_MIN_REQUEST_INTERVAL = 15  # سقف ۵ درخواست در دقیقه؛ حاشیه امن
+GEMINI_429_COOLDOWN_SECONDS = 3600  # پس از 429، یک ساعت هیچ درخواست تازه‌ای نفرست
 GEMINI_REQUEST_LOCK = threading.Lock()
 GEMINI_LAST_REQUEST_AT = 0.0
 
@@ -1152,9 +1153,23 @@ def fetch_source_news(source):
     return all_items
 
 
+class GeminiQuotaError(RuntimeError):
+    """خطای 429؛ کل صف این اجرا باید متوقف شود تا سهمیه بیشتر مصرف نشود."""
+
+
 def gemini_request(payload):
-    """درخواست کنترل‌شده به Gemini با رعایت RPM و مدیریت جداگانه 429/503."""
+    """درخواست کنترل‌شده به Gemini؛ 429 را در PostgreSQL به‌صورت سراسری cooldown می‌کند."""
     global GEMINI_LAST_REQUEST_AT
+    try:
+        pause_until = float(db_get_state("gemini_429_pause_until", "0"))
+    except Exception:
+        pause_until = 0
+    now_epoch = time.time()
+    if pause_until > now_epoch:
+        remaining = int(pause_until - now_epoch)
+        raise GeminiQuotaError(
+            f"Gemini به‌دلیل خطای 429 در حالت توقف ایمن است؛ حدود {remaining // 60 + 1} دقیقه دیگر تلاش نکن."
+        )
     response = None
     with GEMINI_REQUEST_LOCK:
         for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
@@ -1177,8 +1192,18 @@ def gemini_request(payload):
                     detail = response.json().get("error", {}).get("message", "")
                 except Exception:
                     pass
-                raise RuntimeError(
-                    "Gemini HTTP 429؛ محدودیت سهمیه/سرعت. درخواست را تکرار نکردم تا سهمیه بیشتر مصرف نشود. "
+                cooldown = GEMINI_429_COOLDOWN_SECONDS
+                if retry_after:
+                    try:
+                        cooldown = max(cooldown, int(retry_after))
+                    except (TypeError, ValueError):
+                        pass
+                try:
+                    db_set_state("gemini_429_pause_until", str(time.time() + cooldown))
+                except Exception as state_error:
+                    print(f"[Gemini] ذخیره cooldown ناموفق بود: {state_error}", flush=True)
+                raise GeminiQuotaError(
+                    f"Gemini HTTP 429؛ صف متوقف شد و تا {cooldown // 60} دقیقه درخواست جدید ارسال نمی‌شود. "
                     + (f"Retry-After={retry_after}. " if retry_after else "") + detail[:250]
                 )
             if response.status_code != 503 or attempt == GEMINI_MAX_ATTEMPTS:
@@ -1354,6 +1379,9 @@ def process_source(source):
                 conn.commit()
             queued_count += 1
             print(f"[NEWS] خبر {row_id} برای تأیید ارسال شد؛ هنوز در کانال منتشر نشده است.", flush=True)
+        except GeminiQuotaError as ex:
+            print(f"[NEWS BATCH STOP] @{source['account']} {item.get('link')}: {ex}", flush=True)
+            break  # روی 429 سراغ خبر بعدی نرو؛ از مصرف بیشتر سهمیه جلوگیری کن
         except Exception as ex:
             print(f"[NEWS ITEM ERROR] @{source['account']} {item.get('link')}: {ex}", flush=True)
             continue
