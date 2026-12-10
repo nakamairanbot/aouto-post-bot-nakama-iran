@@ -546,11 +546,11 @@ def db_is_seen_or_pending(source_key, post_url):
     with db_connect() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT 1 FROM news_seen WHERE source_key=%s AND post_url=%s
+                SELECT 1 FROM news_seen WHERE post_url=%s
                 UNION ALL
-                SELECT 1 FROM news_pending WHERE source_key=%s AND post_url=%s AND status IN ('pending','publishing','published','rejected')
+                SELECT 1 FROM news_pending WHERE post_url=%s AND status IN ('processing','pending','publishing','published','rejected','review_error')
                 LIMIT 1
-            """, (source_key, post_url, source_key, post_url))
+            """, (post_url, post_url))
             return cur.fetchone() is not None
 
 
@@ -650,6 +650,52 @@ def db_save_pending(source, item, title, body, review_chat_id, review_message_id
             row = cur.fetchone()
         conn.commit()
     return row[0] if row else None
+
+
+def db_claim_news(source, item, review_chat_id):
+    """خبر را پیش از فراخوانی AI به‌صورت اتمیک رزرو می‌کند تا موتور دیگری همان لینک را برندارد."""
+    post_url = item["link"].strip()
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            # قفل سراسری بر اساس URL؛ مستقل از دسته و موتور هوش مصنوعی.
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (post_url,))
+            cur.execute("""
+                SELECT 1 FROM news_seen WHERE post_url=%s
+                UNION ALL
+                SELECT 1 FROM news_pending
+                WHERE post_url=%s AND status IN ('processing','pending','publishing','published','rejected','review_error')
+                LIMIT 1
+            """, (post_url, post_url))
+            if cur.fetchone():
+                return None
+            cur.execute("""
+                INSERT INTO news_pending
+                (source_key, post_url, title, body, image_urls, video_url,
+                 review_chat_id, review_message_id, publish_at, status)
+                VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s,0,%s,'processing')
+                ON CONFLICT(source_key, post_url) DO UPDATE
+                SET title=EXCLUDED.title, body=EXCLUDED.body,
+                    image_urls=EXCLUDED.image_urls, video_url=EXCLUDED.video_url,
+                    review_chat_id=EXCLUDED.review_chat_id, review_message_id=0,
+                    publish_at=EXCLUDED.publish_at, status='processing'
+                WHERE news_pending.status='failed'
+                RETURNING id
+            """, (source["key"], post_url, "در حال پردازش", "در حال تولید متن خبر...",
+                  json.dumps(item.get("image_urls", [])), item.get("video_url", ""),
+                  str(review_chat_id), datetime.now(timezone.utc)))
+            row = cur.fetchone()
+        conn.commit()
+    return row[0] if row else None
+
+
+def db_complete_claim(row_id, title, body):
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""UPDATE news_pending SET title=%s, body=%s, status='pending'
+                           WHERE id=%s AND status='processing' RETURNING id""", (title, body, row_id))
+            row = cur.fetchone()
+        conn.commit()
+    return bool(row)
 
 
 def db_get_state(key, default="0"):
@@ -895,17 +941,24 @@ def translate_source_item(source, item, provider="gemini"):
     published = parse_feed_date(item.get("published"))
     published_local = published.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y-%m-%d %H:%M") if published else "نامشخص"
     prompt = f"""
-تو مترجم خبری فارسی برای کانال تلگرام ناکاما ایران هستی.
+تو دبیر و مترجم خبری حرفه‌ای کانال تلگرامی «ناکاما ایران» هستی. خروجی باید آماده انتشار، دقیق، روان و بدون حاشیه باشد.
 دسته خبر: {source['name']}
 حساب منبع: @{source['account']}
-عنوان اصلی: {item['title']}
+عنوان اصلی پست: {item['title']}
 متن اصلی پست: {item['description']}
 زمان انتشار: {published_local}
 
-متن را دقیق و روان به فارسی ترجمه کن. چیزی اضافه یا حدس نزن. نام افراد، آثار، اعداد و جزئیات را حفظ کن.
-اگر متن فقط تبلیغ، لینک بدون توضیح یا محتوای غیرقابل‌فهم است، NO_VERIFIED_NEWS برگردان.
-خروجی فقط JSON معتبر باشد:
-{{"title":"عنوان فارسی دقیق","summary":"ترجمه فارسی کامل و وفادار متن پست"}}
+وظیفه:
+1) محتوای منبع را بفهم و سپس به فارسی طبیعی و خوش‌خوان بازنویسی/ترجمه کن؛ ترجمه کلمه‌به‌کلمه و ماشینی ننویس.
+2) یک تیتر کوتاه، جذاب، دقیق و غیرتکراری بنویس. تیتر نباید عیناً در متن خلاصه تکرار شود.
+3) در summary اصل خبر را روشن توضیح بده. اگر منبع اطلاعات کافی دارد، حداقل دو جمله کامل و مرتبط بنویس؛ صرفاً تیتر را تکرار نکن و خبر را به یک عبارت مبهم تقلیل نده.
+4) نام رسمی انیمه‌ها، فیلم‌ها، سریال‌ها، اشخاص، شخصیت‌ها، استودیوها و آثار را تا حد امکان با املای اصلی حفظ کن. اعداد، تاریخ‌ها و جزئیات مهم را دقیق نگه دار.
+5) هیچ رویداد، تاریخ، نقل‌قول، دلیل، واکنش، اسم یا جزئیاتی را که در منبع یا داده‌های صریح آن وجود ندارد اختراع نکن. اگر منبع کوتاه است، فقط همان اطلاعات قطعی را با نثر روان بیان کن؛ برای رسیدن به دو جمله اطلاعات جعلی نساز.
+6) از تکرار عنوان در summary، مقدمه‌های کلیشه‌ای، نظر شخصی، هشتگ، منبع‌نویسی و عبارت‌هایی مثل «طبق گزارش‌ها» مگر آنکه در متن منبع آمده باشد، خودداری کن.
+7) اگر پست صرفاً تبلیغ، لینک بدون توضیح، متن نامفهوم یا فاقد خبر قابل‌تأیید است، دقیقاً NO_VERIFIED_NEWS برگردان.
+
+خروجی فقط یک JSON معتبر و بدون Markdown باشد:
+{{"title":"تیتر فارسی دقیق و جذاب","summary":"متن خبری روان و وفادار به منبع"}}
 """.strip()
     if provider == "sambanova":
         raw = sambanova_request(prompt)
@@ -977,19 +1030,24 @@ def process_direct_x_link(post_url):
     # فقط همان پست با شناسه لینک پذیرفته می‌شود؛ هیچ حسابی اسکن نمی‌شود.
     item = next((x for x in items if status_id in x.get("link", "")), items[0])
     item["link"] = f"https://x.com/{account}/status/{status_id}"
-    if db_is_seen(source["key"], item["link"]):
-        return 0
-
-    translated = translate_source_item(source, item)
-    if translated is None:
-        db_add_seen(source["key"], item)
-        return 0
     review_chat = REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), "")
     if not review_chat:
         raise RuntimeError("برای بازبینی خبر مستقیم، REVIEW_CHAT_ID یا ADMIN_USER_IDS تنظیم نشده است.")
-    row_id = db_save_pending(source, item, translated["title"], translated["summary"], review_chat, 0)
+    row_id = db_claim_news(source, item, review_chat)
     if row_id is None:
+        print(f"[NEWS] لینک مستقیم قبلاً توسط موتور/دسته دیگری پردازش شده است: {item['link']}", flush=True)
         return 0
+    try:
+        translated = translate_source_item(source, item)
+        if translated is None:
+            db_set_pending_status(row_id, "rejected")
+            db_add_seen(source["key"], item)
+            return 0
+        if not db_complete_claim(row_id, translated["title"], translated["summary"]):
+            raise RuntimeError("رزرو خبر مستقیم پیش از تکمیل از دست رفت.")
+    except Exception:
+        db_set_pending_status(row_id, "failed")
+        raise
     review_text = review_message_text(source, item, translated["title"], translated["summary"])
     keyboard = {"inline_keyboard": [
         [
@@ -1041,7 +1099,7 @@ def channels_status_text():
 
 
 def process_source(source, provider="gemini"):
-    """فقط قدیمی‌ترین پست واجد شرایط امروز را با مدل انتخاب‌شده آماده بازبینی می‌کند."""
+    """یک خبر را رزرو می‌کند، با موتور انتخابی آماده بازبینی می‌سازد و از پردازش موازی تکراری جلوگیری می‌کند."""
     print(f"[NEWS] بررسی دستی @{source['account']} با {provider}", flush=True)
     candidates, total, today_tehran = get_today_unseen_items(source)
     print(
@@ -1055,20 +1113,22 @@ def process_source(source, provider="gemini"):
     if not candidates:
         return 0
 
-    # فید پیش از این بر اساس زمان صعودی مرتب شده؛ فقط اولین/قدیمی‌ترین پست امروز انتخاب می‌شود.
     item = candidates[0]
+    row_id = db_claim_news(source, item, review_chat)
+    if row_id is None:
+        print(f"[NEWS] این لینک قبلاً توسط یک موتور دیگر رزرو/پردازش شده است: {item['link']}", flush=True)
+        return 0
     try:
         translated = translate_source_item(source, item, provider=provider)
         if translated is None:
             print(f"[NEWS] محتوای قابل ترجمه نبود؛ رد شد: {item['link']}", flush=True)
+            db_set_pending_status(row_id, "rejected")
             db_add_seen(source["key"], item)
             return 0
 
+        if not db_complete_claim(row_id, translated['title'], translated['summary']):
+            raise RuntimeError("رزرو خبر پیش از تکمیل از دست رفت؛ برای جلوگیری از انتشار تکراری متوقف شد.")
         review_text = review_message_text(source, item, translated['title'], translated['summary'])
-        row_id = db_save_pending(source, item, translated['title'], translated['summary'], review_chat, 0)
-        if row_id is None:
-            print(f"[NEWS] خبر از قبل در صف تأیید است: {item['link']}", flush=True)
-            return 0
         keyboard = {"inline_keyboard": [
             [
                 {"text": "✅ تأیید و انتشار", "callback_data": f"approve_news:{row_id}"},
@@ -1093,12 +1153,18 @@ def process_source(source, provider="gemini"):
                     (str(review_chat), review_message_id, row_id),
                 )
             conn.commit()
-        print(f"[NEWS] خبر {row_id} برای بازبینی ارسال شد؛ هنوز منتشر نشده است.", flush=True)
+        print(f"[NEWS] خبر {row_id} برای بازبینی ارسال شد؛ موتورهای دیگر این لینک را دوباره پردازش نمی‌کنند.", flush=True)
         return 1
     except AIQuotaError as ex:
+        db_set_pending_status(row_id, "failed")
         print(f"[NEWS BATCH STOP] @{source['account']} {item.get('link')}: {ex}", flush=True)
         return 0
     except Exception as ex:
+        # خطای فنی اجازه می‌دهد بعداً همان خبر دوباره تلاش شود؛ تا آن زمان خبر به موتور دیگری واگذار نمی‌شود.
+        try:
+            db_set_pending_status(row_id, "failed")
+        except Exception:
+            pass
         print(f"[NEWS ITEM ERROR] @{source['account']} {item.get('link')}: {ex}", flush=True)
         raise
 
