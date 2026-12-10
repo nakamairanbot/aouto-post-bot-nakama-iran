@@ -147,30 +147,41 @@ def send_photo(url, caption=""):
 
 
 def send_news_with_images(caption, image_urls, fallback_text, followup_text):
-    """URL عکس را به Telegram می‌دهد؛ Render بایت‌های عکس را دانلود نمی‌کند."""
+    """ارسال خبر، تاریخ، منبع و پاورقی در یک پست تصویری تا سقف کپشن تلگرام."""
     image_urls = list(dict.fromkeys(image_urls or []))[:10]
     if not image_urls:
         return send_text(fallback_text)
 
-    # محدودیت کپشن عکس تلگرام ۱۰۲۴ نویسه است؛ منبع و فوتر در پیام متنی جدا می‌آیند.
+    # تا وقتی کپشن از محدودیت تلگرام بیشتر نشده، همه اطلاعات در همان پست عکس می‌آیند.
+    full_caption = f"{caption}\n\n{followup_text}".strip()
+    if len(full_caption) <= 1024:
+        caption_to_send = full_caption
+        send_followup = False
+    else:
+        # برای متن‌های بلندتر، کپشن را ناقص نمی‌کنیم و پیام منبع جداگانه می‌ماند.
+        caption_to_send = caption
+        send_followup = True
+
     if len(image_urls) == 1:
-        result = send_photo(image_urls[0], caption)
+        result = send_photo(image_urls[0], caption_to_send)
     else:
         media = []
         for index, image_url in enumerate(image_urls):
             item = {"type": "photo", "media": image_url}
             if index == 0:
-                item["caption"] = caption[:1024]
+                item["caption"] = caption_to_send[:1024]
                 item["parse_mode"] = "HTML"
             media.append(item)
         result = tg("sendMediaGroup", chat_id=CHANNEL, media=media)
 
     if result and result.get("ok"):
-        followup_result = send_text(followup_text)
-        if followup_result and followup_result.get("ok"):
-            return result
-        print("[هشدار] عکس ارسال شد اما پیام منبع/پاورقی ارسال نشد.", flush=True)
-        # چون خود خبر منتشر شده، آن را موفق محسوب می‌کنیم تا در اجرای بعدی تکرار نشود.
+        if send_followup:
+            followup_result = send_text(followup_text)
+            if not followup_result or not followup_result.get("ok"):
+                print(
+                    "[هشدار] عکس ارسال شد اما پیام منبع/پاورقی ارسال نشد.",
+                    flush=True,
+                )
         return result
 
     print("[هشدار] ارسال عکس ناموفق بود؛ خبر کامل به‌صورت متنی ارسال می‌شود.", flush=True)
