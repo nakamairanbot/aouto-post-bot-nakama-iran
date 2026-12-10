@@ -781,7 +781,6 @@ def post_onepiece_news():
     )
     followup = (
         (f"🗓 تاریخ انتشار: {e(date_label)}\n" if date_label else "")
-        + f'🔗 <b>منبع:</b> <a href="{safe_url}">{safe_title}</a>'
         + footer("#اخبار_وان_پیس #وان_پیس #انیمه")
     )
     message = caption + "\n\n" + followup
@@ -1282,7 +1281,7 @@ def publish_due_news():
             continue
         link = html.escape(post_url, quote=True)
         caption = f"{source['heading']}\n\n<b>{e(title)}</b>\n\n{e(body)}"
-        followup = f'🔗 <b>منبع:</b> <a href="{link}">@{e(source["account"])}</a>' + footer(source["hashtags"])
+        followup = footer(source["hashtags"])
         full_text = caption + "\n\n" + followup
         result = send_news_with_images(
             caption, image_urls or [], full_text, followup, video_url=video_url or ""
