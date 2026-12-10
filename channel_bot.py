@@ -435,8 +435,7 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 # شناسه عددی ادمین‌های مجاز برای اجرای دستور در گفت‌وگوی خصوصی با ربات
 ADMIN_USER_IDS = {x.strip() for x in os.environ.get("ADMIN_USER_IDS", "").split(",") if x.strip()}
 TELEGRAM_POLL_SECONDS = 2
-REVIEW_HOURS = 2
-MAX_ITEMS_PER_SOURCE = 2
+MAX_ITEMS_PER_SOURCE = 1
 GEMINI_MAX_ATTEMPTS = 2
 GEMINI_MIN_REQUEST_INTERVAL = 15  # سقف ۵ درخواست در دقیقه؛ حاشیه امن
 GEMINI_429_COOLDOWN_SECONDS = 3600  # پس از 429، یک ساعت هیچ درخواست تازه‌ای نفرست
@@ -532,7 +531,7 @@ def db_is_seen_or_pending(source_key, post_url):
             cur.execute("""
                 SELECT 1 FROM news_seen WHERE source_key=%s AND post_url=%s
                 UNION ALL
-                SELECT 1 FROM news_pending WHERE source_key=%s AND post_url=%s AND status IN ('pending','publishing','published')
+                SELECT 1 FROM news_pending WHERE source_key=%s AND post_url=%s AND status IN ('pending','publishing','published','rejected')
                 LIMIT 1
             """, (source_key, post_url, source_key, post_url))
             return cur.fetchone() is not None
@@ -546,6 +545,44 @@ def db_get_pending_by_id(row_id):
                 FROM news_pending WHERE id=%s
             """, (row_id,))
             return cur.fetchone()
+
+
+def db_get_pending_full(row_id):
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT id, source_key, post_url, title, body, image_urls, video_url,
+                       status, review_chat_id, review_message_id
+                FROM news_pending WHERE id=%s
+            """, (row_id,))
+            return cur.fetchone()
+
+
+def db_get_today_pending():
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT id, source_key, title, post_url, created_at
+                FROM news_pending
+                WHERE status='pending'
+                  AND (created_at AT TIME ZONE 'Asia/Tehran')::date =
+                      (NOW() AT TIME ZONE 'Asia/Tehran')::date
+                ORDER BY created_at ASC, id ASC
+            """)
+            return cur.fetchall()
+
+
+def db_update_pending_body(row_id, corrected_text):
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE news_pending SET body=%s
+                WHERE id=%s AND status='pending'
+                RETURNING id
+            """, (corrected_text.strip(), row_id))
+            row = cur.fetchone()
+        conn.commit()
+    return bool(row)
 
 
 def db_find_pending_by_review_message(chat_id, message_id):
@@ -577,8 +614,8 @@ def db_add_seen(source_key, item):
         conn.commit()
 
 
-def db_save_pending(source, item, title, body, review_message_id):
-    publish_at = datetime.now(timezone.utc) + timedelta(hours=REVIEW_HOURS)
+def db_save_pending(source, item, title, body, review_chat_id, review_message_id):
+    publish_at = datetime.now(timezone.utc)
     with db_connect() as conn:
         with conn.cursor() as cur:
             cur.execute("""
@@ -591,44 +628,11 @@ def db_save_pending(source, item, title, body, review_message_id):
             """, (
                 source["key"], item["link"], title, body,
                 json.dumps(item.get("image_urls", [])), item.get("video_url", ""),
-                str(REVIEW_CHAT_ID), review_message_id, publish_at,
+                str(review_chat_id), review_message_id, publish_at,
             ))
             row = cur.fetchone()
         conn.commit()
     return row[0] if row else None
-
-
-def db_update_pending_text(review_message_id, corrected_text):
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                UPDATE news_pending SET body=%s
-                WHERE review_chat_id=%s AND review_message_id=%s AND status='pending'
-                RETURNING id
-            """, (corrected_text.strip(), str(REVIEW_CHAT_ID), review_message_id))
-            row = cur.fetchone()
-        conn.commit()
-    return bool(row)
-
-
-def db_get_due_pending():
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT id, source_key, post_url, title, body, image_urls, video_url
-                FROM news_pending
-                WHERE status='pending' AND publish_at <= NOW()
-                ORDER BY publish_at ASC, id ASC
-                LIMIT 30
-            """)
-            return cur.fetchall()
-
-
-def db_mark_pending_done(row_id, status="published"):
-    with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("UPDATE news_pending SET status=%s WHERE id=%s AND status='pending'", (status, row_id))
-        conn.commit()
 
 
 def db_get_state(key, default="0"):
@@ -764,8 +768,8 @@ def review_message_text(source, item, title, body):
         f"<b>{e(title)}</b>\n\n{e(body)}\n\n"
         f"🕒 زمان پست اصلی: {e(date_text)}\n"
         f"🔗 <a href=\"{link}\">مشاهده پست اصلی (@{e(source['account'])})</a>\n\n"
-        "✏️ برای اصلاح، روی همین پیام Reply بزنید و متن کامل اصلاح‌شده را ارسال کنید.\n"
-        "✅ برای انتشار فوری، دکمه «تأیید و انتشار فوری» را بزنید؛ بدون تأیید شما منتشر نمی‌شود."
+        "✏️ برای اصلاح، دکمه «اصلاح متن» را بزنید و متن کامل جایگزین را ارسال کنید.\n"
+        "✅ با تأیید، خبر فوراً منتشر می‌شود؛ بدون تأیید شما منتشر نخواهد شد."
     )
 
 
@@ -811,17 +815,34 @@ def process_direct_x_link(post_url):
     if translated is None:
         db_add_seen(source["key"], item)
         return 0
-    caption = f"{source['heading']}\n\n<b>{e(translated['title'])}</b>\n\n{e(translated['summary'])}"
-    followup = footer(source["hashtags"])
-    full_text = caption + "\n\n" + followup
-    sent = send_news_with_images(
-        caption, item.get("image_urls", []), full_text, followup,
-        video_url=item.get("video_url", ""),
-    )
-    if not sent or not sent.get("ok"):
-        raise RuntimeError("ارسال خبر مستقیم به کانال ناموفق بود؛ خبر در فهرست تکراری‌ها ثبت نشد.")
-    db_add_seen(source["key"], item)
-    print(f"[NEWS] پست @{account} مستقیماً در کانال منتشر شد.", flush=True)
+    review_chat = REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), "")
+    if not review_chat:
+        raise RuntimeError("برای بازبینی خبر مستقیم، REVIEW_CHAT_ID یا ADMIN_USER_IDS تنظیم نشده است.")
+    row_id = db_save_pending(source, item, translated["title"], translated["summary"], review_chat, 0)
+    if row_id is None:
+        return 0
+    review_text = review_message_text(source, item, translated["title"], translated["summary"])
+    keyboard = {"inline_keyboard": [
+        [
+            {"text": "✅ تأیید و انتشار", "callback_data": f"approve_news:{row_id}"},
+            {"text": "❌ رد خبر", "callback_data": f"reject_news:{row_id}"},
+        ],
+        [{"text": "✏️ اصلاح متن", "callback_data": f"edit_news:{row_id}"}],
+        [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
+    ]}
+    review_result = tg("sendMessage", chat_id=review_chat, text=review_text,
+                       parse_mode="HTML", reply_markup=keyboard,
+                       link_preview_options={"is_disabled": True})
+    if not review_result or not review_result.get("ok"):
+        db_set_pending_status(row_id, "review_error")
+        raise RuntimeError("ارسال لینک برای بازبینی به گفت‌وگوی خصوصی ناموفق بود.")
+    review_message_id = review_result["result"]["message_id"]
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE news_pending SET review_chat_id=%s, review_message_id=%s WHERE id=%s",
+                        (str(review_chat), review_message_id, row_id))
+        conn.commit()
+    print(f"[NEWS] پست مستقیم @{account} برای بازبینی ارسال شد.", flush=True)
     return 1
 
 
@@ -838,147 +859,183 @@ def get_today_unseen_items(source):
 
 
 def channels_status_text():
-    lines = ["📊 وضعیت خبرهای ارسال‌نشده (پست‌های امروز):"]
-    for source in NEWS_SOURCES:
-        eligible, total, today = get_today_unseen_items(source)
-        lines.append(f"• {source['name']}: {len(eligible)} پست")
-    return "\n".join(lines)
+    rows = db_get_today_pending()
+    if not rows:
+        return "📭 امروز پست تأییدنشده‌ای در صف نداریم."
+    lines = [f"📋 پست‌های منتشرنشده امروز: {len(rows)} مورد", ""]
+    for row_id, source_key, title, post_url, created_at in rows:
+        source = next((x for x in NEWS_SOURCES if x["key"] == source_key), None)
+        name = source["name"] if source else source_key
+        local_time = created_at.astimezone(ZoneInfo(TIMEZONE)).strftime("%H:%M") if created_at else "--:--"
+        lines.append(f"• #{row_id} | {name} | {local_time} | {title[:100]}\n{post_url}")
+    return "\n\n".join(lines)
 
 
 def process_source(source):
-    """خبرها را می‌سازد و برای تأیید به گفت‌وگوی خصوصی ادمین می‌فرستد؛ انتشار فقط با دکمه است."""
+    """فقط قدیمی‌ترین پست واجد شرایطِ امروز را با Gemini آماده بازبینی می‌کند."""
     print(f"[NEWS] بررسی دستی @{source['account']}", flush=True)
     candidates, total, today_tehran = get_today_unseen_items(source)
     print(
         f"[NEWS] تاریخ مبنا: {today_tehran.isoformat()} ({TIMEZONE})؛ "
-        f"{len(candidates)} پست جدیدِ بدون سابقه (از {total} پست فید). سقف این اجرا: {MAX_ITEMS_PER_SOURCE}.",
+        f"{len(candidates)} پست جدیدِ بدون سابقه (از {total} پست فید). سقف این اجرا: 1.",
         flush=True,
     )
     review_chat = REVIEW_CHAT_ID or (next(iter(ADMIN_USER_IDS), ""))
     if not review_chat:
         raise RuntimeError("برای دریافت پست‌های بازبینی، REVIEW_CHAT_ID یا ADMIN_USER_IDS باید تنظیم باشد.")
+    if not candidates:
+        return 0
 
-    queued_count = 0
-    for item in candidates[:MAX_ITEMS_PER_SOURCE]:
-        try:
-            translated = translate_source_item(source, item)
-            if translated is None:
-                print(f"[NEWS] محتوای قابل ترجمه نبود؛ رد شد: {item['link']}", flush=True)
-                db_add_seen(source["key"], item)
-                continue
+    # فید پیش از این بر اساس زمان صعودی مرتب شده؛ فقط اولین/قدیمی‌ترین پست امروز انتخاب می‌شود.
+    item = candidates[0]
+    try:
+        translated = translate_source_item(source, item)
+        if translated is None:
+            print(f"[NEWS] محتوای قابل ترجمه نبود؛ رد شد: {item['link']}", flush=True)
+            db_add_seen(source["key"], item)
+            return 0
 
-            caption = f"{source['heading']}\n\n<b>{e(translated['title'])}</b>\n\n{e(translated['summary'])}"
-            review_text = review_message_text(source, item, translated['title'], translated['summary'])
-            # ابتدا رکورد pending را ثبت می‌کنیم تا اجرای مجدد، همان خبر را دوباره نسازد.
-            row_id = db_save_pending(source, item, translated['title'], translated['summary'], 0)
-            if row_id is None:
-                print(f"[NEWS] خبر از قبل در صف تأیید است: {item['link']}", flush=True)
-                continue
-            keyboard = {"inline_keyboard": [[{"text": "✅ تأیید و انتشار فوری", "callback_data": f"approve_news:{row_id}"}]]}
-            review_result = tg(
-                "sendMessage", chat_id=review_chat, text=review_text,
-                parse_mode="HTML", reply_markup=keyboard,
-                link_preview_options={"is_disabled": True},
-            )
-            if not review_result or not review_result.get("ok"):
-                db_set_pending_status(row_id, "review_error")
-                raise RuntimeError("ارسال پیام بازبینی به گفت‌وگوی خصوصی ناموفق بود؛ شناسه چت و شروع گفت‌وگو با ربات را بررسی کن.")
-            review_message_id = review_result["result"]["message_id"]
-            with db_connect() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("UPDATE news_pending SET review_chat_id=%s, review_message_id=%s WHERE id=%s", (str(review_chat), review_message_id, row_id))
-                conn.commit()
-            queued_count += 1
-            print(f"[NEWS] خبر {row_id} برای تأیید ارسال شد؛ هنوز در کانال منتشر نشده است.", flush=True)
-        except GeminiQuotaError as ex:
-            print(f"[NEWS BATCH STOP] @{source['account']} {item.get('link')}: {ex}", flush=True)
-            break  # روی 429 سراغ خبر بعدی نرو؛ از مصرف بیشتر سهمیه جلوگیری کن
-        except Exception as ex:
-            print(f"[NEWS ITEM ERROR] @{source['account']} {item.get('link')}: {ex}", flush=True)
-            continue
-    return queued_count
+        review_text = review_message_text(source, item, translated['title'], translated['summary'])
+        row_id = db_save_pending(source, item, translated['title'], translated['summary'], review_chat, 0)
+        if row_id is None:
+            print(f"[NEWS] خبر از قبل در صف تأیید است: {item['link']}", flush=True)
+            return 0
+        keyboard = {"inline_keyboard": [
+            [
+                {"text": "✅ تأیید و انتشار", "callback_data": f"approve_news:{row_id}"},
+                {"text": "❌ رد خبر", "callback_data": f"reject_news:{row_id}"},
+            ],
+            [{"text": "✏️ اصلاح متن", "callback_data": f"edit_news:{row_id}"}],
+            [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
+        ]}
+        review_result = tg(
+            "sendMessage", chat_id=review_chat, text=review_text,
+            parse_mode="HTML", reply_markup=keyboard,
+            link_preview_options={"is_disabled": True},
+        )
+        if not review_result or not review_result.get("ok"):
+            db_set_pending_status(row_id, "review_error")
+            raise RuntimeError("ارسال پیام بازبینی ناموفق بود؛ شناسه چت و شروع گفت‌وگو با ربات را بررسی کن.")
+        review_message_id = review_result["result"]["message_id"]
+        with db_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE news_pending SET review_chat_id=%s, review_message_id=%s WHERE id=%s",
+                    (str(review_chat), review_message_id, row_id),
+                )
+            conn.commit()
+        print(f"[NEWS] خبر {row_id} برای بازبینی ارسال شد؛ هنوز منتشر نشده است.", flush=True)
+        return 1
+    except GeminiQuotaError as ex:
+        print(f"[NEWS BATCH STOP] @{source['account']} {item.get('link')}: {ex}", flush=True)
+        return 0
+    except Exception as ex:
+        print(f"[NEWS ITEM ERROR] @{source['account']} {item.get('link')}: {ex}", flush=True)
+        raise
 
 
-def approve_pending_news(row_id, callback_query):
-    """با کلیک دکمه یا Reply با متن «تأیید»، خبر فوراً منتشر شود."""
-    callback_id = callback_query.get("id")
-    sender_id = str(callback_query.get("from", {}).get("id", ""))
-    if sender_id not in ADMIN_USER_IDS:
-        if callback_id:
-            tg("answerCallbackQuery", callback_query_id=callback_id, text="⛔ اجازه انتشار نداری.", show_alert=True)
-        return
-
-    row = db_get_pending_by_id(row_id)
-    if not row:
-        if callback_id:
-            tg("answerCallbackQuery", callback_query_id=callback_id, text="این خبر پیدا نشد یا حذف شده است.", show_alert=True)
-        return
-    _, source_key, post_url, title, body, image_urls, video_url, status = row
-    if status != "pending":
-        if callback_id:
-            tg("answerCallbackQuery", callback_query_id=callback_id, text="این خبر قبلاً بررسی شده است.", show_alert=True)
-        return
-
-    db_set_pending_status(row_id, "publishing")
+def _source_for_key(source_key):
     source = next((x for x in NEWS_SOURCES if x["key"] == source_key), None)
     if source is None and source_key.startswith("direct_"):
         account = source_key[len("direct_"):]
         source = {"key": source_key, "name": f"پست مستقیم از @{account}", "account": account,
                   "hashtags": "#اخبار #انیمه #فیلم_و_سریال", "heading": "📰 خبر از لینک ارسالی"}
+    return source
+
+
+def publish_pending_news(row_id, callback_query=None, corrected_body=None):
+    sender_id = str((callback_query or {}).get("from", {}).get("id", ""))
+    callback_id = (callback_query or {}).get("id")
+    if sender_id not in ADMIN_USER_IDS:
+        if callback_id:
+            tg("answerCallbackQuery", callback_query_id=callback_id, text="⛔ اجازه انتشار نداری.", show_alert=True)
+        return False
+    row = db_get_pending_full(row_id)
+    if not row:
+        if callback_id:
+            tg("answerCallbackQuery", callback_query_id=callback_id, text="این خبر پیدا نشد.", show_alert=True)
+        return False
+    _, source_key, post_url, title, body, image_urls, video_url, status, review_chat, review_message = row
+    if status != "pending":
+        if callback_id:
+            tg("answerCallbackQuery", callback_query_id=callback_id, text="این خبر قبلاً بررسی شده است.", show_alert=True)
+        return False
+    if corrected_body is not None:
+        body = corrected_body.strip()
+        if not body or not db_update_pending_body(row_id, body):
+            if callback_id:
+                tg("answerCallbackQuery", callback_query_id=callback_id, text="متن اصلاح‌شده خالی یا نامعتبر است.", show_alert=True)
+            return False
+
+    source = _source_for_key(source_key)
     if source is None:
         db_set_pending_status(row_id, "error")
-        if callback_id:
-            tg("answerCallbackQuery", callback_query_id=callback_id, text="منبع خبر شناسایی نشد.", show_alert=True)
-        return
-
+        return False
+    db_set_pending_status(row_id, "publishing")
     caption = f"{source['heading']}\n\n<b>{e(title)}</b>\n\n{e(body)}"
     followup = footer(source["hashtags"])
-    result = send_news_with_images(caption, image_urls or [], caption + "\n\n" + followup, followup, video_url=video_url or "")
+    result = send_news_with_images(
+        caption, image_urls or [], caption + "\n\n" + followup, followup,
+        video_url=video_url or "",
+    )
     if result and result.get("ok"):
-        db_mark_pending_done(row_id, "published")
+        db_set_pending_status(row_id, "published")
         db_add_seen(source_key, {"link": post_url, "published": None})
         if callback_id:
             tg("answerCallbackQuery", callback_query_id=callback_id, text="✅ منتشر شد.")
-        message = callback_query.get("message", {})
-        tg("editMessageReplyMarkup", chat_id=message.get("chat", {}).get("id"), message_id=message.get("message_id"), reply_markup={"inline_keyboard": []})
-        tg("sendMessage", chat_id=message.get("chat", {}).get("id"), text=f"✅ خبر شماره {row_id} با موفقیت در کانال منتشر شد.")
-        print(f"[APPROVE] خبر {row_id} منتشر شد.", flush=True)
+        if review_chat and review_message:
+            tg("editMessageReplyMarkup", chat_id=review_chat, message_id=review_message, reply_markup={"inline_keyboard": []})
+            tg("sendMessage", chat_id=review_chat, text=f"✅ خبر شماره {row_id} با موفقیت در کانال منتشر شد.")
+        print(f"[PUBLISH] خبر {row_id} منتشر شد.", flush=True)
+        return True
+    db_set_pending_status(row_id, "pending")
+    if callback_id:
+        tg("answerCallbackQuery", callback_query_id=callback_id, text="❌ انتشار ناموفق بود؛ دوباره تلاش کن.", show_alert=True)
+    return False
+
+
+def reject_pending_news(row_id, callback_query):
+    sender_id = str(callback_query.get("from", {}).get("id", ""))
+    if sender_id not in ADMIN_USER_IDS:
+        tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="⛔ اجازه رد خبر نداری.", show_alert=True)
+        return
+    row = db_get_pending_full(row_id)
+    if not row or row[7] != "pending":
+        tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="این خبر دیگر در انتظار بررسی نیست.", show_alert=True)
+        return
+    db_set_pending_status(row_id, "rejected")
+    tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="خبر رد شد.")
+    msg = callback_query.get("message", {})
+    tg("editMessageReplyMarkup", chat_id=msg.get("chat", {}).get("id"), message_id=msg.get("message_id"), reply_markup={"inline_keyboard": []})
+    tg("sendMessage", chat_id=msg.get("chat", {}).get("id"), text=f"❌ خبر شماره {row_id} رد شد.", reply_markup=home_keyboard())
+
+
+def home_keyboard():
+    return {"inline_keyboard": [
+        [{"text": "🏴‍☠️ اخبار وان‌پیس", "callback_data": "source:onepiece"}],
+        [{"text": "🎌 اخبار انیمه", "callback_data": "source:anime"}],
+        [{"text": "🎬 اخبار هالیوود", "callback_data": "source:hollywood"}],
+        [{"text": "📋 پست‌های منتشرنشده امروز", "callback_data": "today_pending"}],
+    ]}
+
+
+def show_home(chat_id, message=None):
+    text_value = "🏴‍☠️ <b>پنل مدیریت ناکاما ایران</b>\n\nیکی از بخش‌های زیر را انتخاب کن:"
+    if message:
+        tg("editMessageText", chat_id=chat_id, message_id=message.get("message_id"),
+           text=text_value, parse_mode="HTML", reply_markup=home_keyboard())
     else:
-        db_set_pending_status(row_id, "pending")
-        if callback_id:
-            tg("answerCallbackQuery", callback_query_id=callback_id, text="❌ انتشار ناموفق بود؛ دوباره تلاش کن.", show_alert=True)
+        tg("sendMessage", chat_id=chat_id, text=text_value, parse_mode="HTML", reply_markup=home_keyboard())
 
 
-def publish_due_news():
-    for row in db_get_due_pending():
-        row_id, source_key, post_url, title, body, image_urls, video_url = row
-        source = next((x for x in NEWS_SOURCES if x["key"] == source_key), None)
-        if source is None and source_key.startswith("direct_"):
-            account = source_key[len("direct_"):]
-            source = {
-                "key": source_key, "name": f"پست مستقیم از @{account}",
-                "account": account, "hashtags": "#اخبار #انیمه #فیلم_و_سریال",
-                "heading": "📰 خبر از لینک ارسالی",
-            }
-        if source is None:
-            db_mark_pending_done(row_id, "error")
-            continue
-        link = html.escape(post_url, quote=True)
-        caption = f"{source['heading']}\n\n<b>{e(title)}</b>\n\n{e(body)}"
-        followup = footer(source["hashtags"])
-        full_text = caption + "\n\n" + followup
-        result = send_news_with_images(
-            caption, image_urls or [], full_text, followup, video_url=video_url or ""
-        )
-        if result and result.get("ok"):
-            db_mark_pending_done(row_id, "published")
-            print(f"[AUTO-PUBLISH] خبر {row_id} منتشر شد.", flush=True)
-        else:
-            print(f"[AUTO-PUBLISH] انتشار خبر {row_id} ناموفق بود؛ در صف باقی می‌ماند.", flush=True)
+def show_today_pending(chat_id):
+    tg("sendMessage", chat_id=chat_id, text=channels_status_text(), reply_markup={
+        "inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]
+    }, disable_web_page_preview=True)
 
 
 def handle_telegram_updates():
-    """دریافت فرمان‌های دستی ادمین برای انتشار مستقیم خبر در کانال."""
+    """پنل شیشه‌ای، دریافت فرمان‌ها و مدیریت خبرهای در انتظار."""
     offset = int(db_get_state("telegram_update_offset", "0"))
     command_sources = {f"/{x['key']}": x for x in NEWS_SOURCES}
     while True:
@@ -997,95 +1054,104 @@ def handle_telegram_updates():
                 db_set_state("telegram_update_offset", offset)
                 callback_query = update.get("callback_query")
                 if callback_query:
-                    callback_data = callback_query.get("data", "")
-                    match = re.fullmatch(r"approve_news:(\d+)", callback_data)
-                    if match:
-                        try:
-                            approve_pending_news(int(match.group(1)), callback_query)
-                        except Exception as ex:
-                            print(f"[APPROVE ERROR] {ex}", flush=True)
-                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="❌ خطا هنگام انتشار؛ لاگ Render را بررسی کن.", show_alert=True)
+                    data_value = callback_query.get("data", "")
+                    sender_id = str(callback_query.get("from", {}).get("id", ""))
+                    msg = callback_query.get("message", {})
+                    chat_id = str(msg.get("chat", {}).get("id", ""))
+                    if sender_id not in ADMIN_USER_IDS:
+                        tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="⛔ دسترسی غیرمجاز.", show_alert=True)
+                        continue
+                    if data_value == "home":
+                        db_set_state(f"edit_pending_{sender_id}", "")
+                        tg("answerCallbackQuery", callback_query_id=callback_query["id"])
+                        show_home(chat_id, msg)
+                    elif data_value == "today_pending":
+                        tg("answerCallbackQuery", callback_query_id=callback_query["id"])
+                        show_today_pending(chat_id)
+                    elif data_value.startswith("source:"):
+                        key = data_value.split(":", 1)[1]
+                        source = next((x for x in NEWS_SOURCES if x["key"] == key), None)
+                        tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="در حال بررسی...")
+                        if source:
+                            tg("sendMessage", chat_id=chat_id, text=f"🔎 بررسی {source['name']} شروع شد...", reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
+                            try:
+                                count = process_source(source)
+                                result_text = "📝 یک پست برای بازبینی آماده شد." if count else "ℹ️ پست واجد شرایطی برای امروز پیدا نشد یا پردازش Gemini متوقف شد."
+                                tg("sendMessage", chat_id=chat_id, text=result_text, reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
+                            except Exception as ex:
+                                print(f"[SOURCE ERROR] {key}: {ex}", flush=True)
+                                tg("sendMessage", chat_id=chat_id, text="❌ بررسی منبع ناموفق بود؛ لاگ Render را بررسی کن.", reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
+                    else:
+                        match = re.fullmatch(r"(approve_news|reject_news|edit_news):(\d+)", data_value)
+                        if match:
+                            action, row_text = match.groups()
+                            row_id = int(row_text)
+                            if action == "approve_news":
+                                publish_pending_news(row_id, callback_query)
+                            elif action == "reject_news":
+                                reject_pending_news(row_id, callback_query)
+                            else:
+                                row = db_get_pending_full(row_id)
+                                if row and row[7] == "pending":
+                                    db_set_state(f"edit_pending_{sender_id}", str(row_id))
+                                    tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="متن جدید را ارسال کن.")
+                                    tg("sendMessage", chat_id=chat_id,
+                                       text=f"✏️ متن کامل جایگزین خبر #{row_id} را در یک پیام بفرست. پس از دریافت، همان لحظه با رسانه اصلی منتشر می‌شود.",
+                                       reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
+                                else:
+                                    tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="این خبر دیگر در انتظار بررسی نیست.", show_alert=True)
                     continue
 
                 message = update.get("message")
                 if not message:
                     continue
-
                 chat = message.get("chat", {})
                 chat_id = str(chat.get("id", ""))
                 sender_id = str(message.get("from", {}).get("id", ""))
                 text_value = (message.get("text") or "").strip()
-                reply = message.get("reply_to_message")
-
-                # تأیید با Reply و نوشتن «تأیید» یا «تایید» نیز پشتیبانی می‌شود.
-                if reply and text_value.replace("ي", "ی").replace("ك", "ک").strip() in {"تایید", "تأیید"}:
-                    is_authorized_private = chat.get("type") == "private" and sender_id in ADMIN_USER_IDS
-                    if is_authorized_private:
-                        pending_id = db_find_pending_by_review_message(chat_id, reply.get("message_id"))
-                        if pending_id:
-                            approve_pending_news(pending_id, {"id": None, "from": message.get("from", {}), "message": reply})
-                            continue
-
-                # فرمان‌ها فقط در گفت‌وگوی خصوصی ادمین‌های مجاز یا چت بازبینی قدیمی پذیرفته می‌شوند.
-                if text_value.startswith("/"):
-                    command = text_value.split()[0].split("@")[0].lower()
-                    is_review_group = chat_id == str(REVIEW_CHAT_ID)
-                    is_authorized_private = chat.get("type") == "private" and sender_id in ADMIN_USER_IDS
-                    if command == "/chanells-status":
-                        if not (is_review_group or is_authorized_private):
-                            tg("sendMessage", chat_id=chat_id, text="⛔ اجازه اجرای این دستور را نداری.")
-                            continue
-                        try:
-                            tg("sendMessage", chat_id=chat_id, text=channels_status_text())
-                        except Exception as ex:
-                            print(f"[STATUS ERROR] {ex}", flush=True)
-                            tg("sendMessage", chat_id=chat_id, text="❌ دریافت وضعیت کانال‌ها ناموفق بود؛ لاگ Render را بررسی کن.")
-                        continue
-
-                    if command in command_sources:
-                        if not (is_review_group or is_authorized_private):
-                            tg("sendMessage", chat_id=chat_id, text="⛔ اجازه اجرای این دستور را نداری.")
-                            continue
-                        source = command_sources[command]
-                        tg("sendMessage", chat_id=chat_id, text=f"🔎 بررسی {source['name']} از @{source['account']} شروع شد...")
-                        try:
-                            count = process_source(source)
-                            if count:
-                                result_text = f"📝 بررسی تمام شد؛ {count} خبر برای تأیید به گفت‌وگوی خصوصی ارسال شد. با دکمه زیر هر خبر را فوراً منتشر کن."
-                            else:
-                                result_text = "ℹ️ بررسی تمام شد؛ خبر جدیدی برای بازبینی پیدا نشد."
-                            tg("sendMessage", chat_id=chat_id, text=result_text)
-                        except Exception as ex:
-                            print(f"[COMMAND ERROR] {command}: {ex}", flush=True)
-                            tg("sendMessage", chat_id=chat_id, text="❌ هنگام بررسی منبع خطایی رخ داد. لاگ Render را بررسی کن.")
-                        continue
-
-                # لینک مستقیم X در گفت‌وگوی خصوصی ادمین یا گروه بازبینی:
-                # فقط همان پست بررسی و مستقیماً در کانال منتشر می‌شود.
-                direct_link = re.search(
-                    r"https?://(?:www\.)?(?:x\.com|twitter\.com)/[A-Za-z0-9_]+/status/\d+",
-                    text_value,
-                    re.IGNORECASE,
-                )
-                if direct_link:
-                    is_review_group = chat_id == str(REVIEW_CHAT_ID)
-                    is_authorized_private = chat.get("type") == "private" and sender_id in ADMIN_USER_IDS
-                    if not (is_review_group or is_authorized_private):
-                        tg("sendMessage", chat_id=chat_id, text="⛔ فقط ادمین مجاز می‌تواند لینک خبر ارسال کند.")
-                        continue
-                    tg("sendMessage", chat_id=chat_id, text="🔎 لینک دریافت شد؛ فقط همان پست را بررسی می‌کنم...")
-                    try:
-                        count = process_direct_x_link(direct_link.group(0))
-                        result_text = (
-                            "✅ پست مستقیماً در کانال منتشر شد."
-                            if count else "ℹ️ پست جدیدی برای صف بازبینی ثبت نشد؛ ممکن است قبلاً بررسی شده یا محتوای قابل ترجمه نداشته باشد."
-                        )
-                        tg("sendMessage", chat_id=chat_id, text=result_text)
-                    except Exception as ex:
-                        print(f"[DIRECT LINK ERROR] {ex}", flush=True)
-                        tg("sendMessage", chat_id=chat_id, text="❌ بررسی لینک ناموفق بود. لینک X را بررسی کن و لاگ Render را ببین.")
+                if chat.get("type") != "private" or sender_id not in ADMIN_USER_IDS:
                     continue
 
+                if text_value.startswith("/start"):
+                    show_home(chat_id)
+                    continue
+
+                # اگر ادمین وارد حالت اصلاح شده باشد، متن جدید فوراً منتشر می‌شود.
+                edit_row = db_get_state(f"edit_pending_{sender_id}", "")
+                if edit_row and text_value and not text_value.startswith("/"):
+                    db_set_state(f"edit_pending_{sender_id}", "")
+                    try:
+                        if publish_pending_news(int(edit_row), {"from": message.get("from", {})}, corrected_body=text_value):
+                            tg("sendMessage", chat_id=chat_id, text="✅ متن اصلاح‌شده با رسانه اصلی در کانال منتشر شد.", reply_markup=home_keyboard())
+                        else:
+                            tg("sendMessage", chat_id=chat_id, text="❌ اصلاح یا انتشار انجام نشد؛ ممکن است خبر قبلاً بررسی شده باشد.", reply_markup=home_keyboard())
+                    except Exception as ex:
+                        print(f"[EDIT/PUBLISH ERROR] {ex}", flush=True)
+                        tg("sendMessage", chat_id=chat_id, text="❌ هنگام اصلاح/انتشار خطایی رخ داد.", reply_markup=home_keyboard())
+                    continue
+
+                if text_value.startswith("/"):
+                    command = text_value.split()[0].split("@")[0].lower()
+                    if command in command_sources:
+                        source = command_sources[command]
+                        tg("sendMessage", chat_id=chat_id, text=f"🔎 بررسی {source['name']} شروع شد...")
+                        try:
+                            count = process_source(source)
+                            tg("sendMessage", chat_id=chat_id, text="📝 پست برای بازبینی آماده شد." if count else "ℹ️ پست واجد شرایطی پیدا نشد.", reply_markup=home_keyboard())
+                        except Exception as ex:
+                            print(f"[COMMAND ERROR] {command}: {ex}", flush=True)
+                            tg("sendMessage", chat_id=chat_id, text="❌ خطا هنگام بررسی منبع.", reply_markup=home_keyboard())
+                        continue
+
+                direct_link = re.search(r"https?://(?:www\.)?(?:x\.com|twitter\.com)/[A-Za-z0-9_]+/status/\d+", text_value, re.IGNORECASE)
+                if direct_link:
+                    tg("sendMessage", chat_id=chat_id, text="🔎 لینک دریافت شد؛ در حال پردازش...")
+                    try:
+                        count = process_direct_x_link(direct_link.group(0))
+                        tg("sendMessage", chat_id=chat_id, text="✅ پست منتشر شد." if count else "ℹ️ پست جدیدی پردازش نشد.", reply_markup=home_keyboard())
+                    except Exception as ex:
+                        print(f"[DIRECT LINK ERROR] {ex}", flush=True)
+                        tg("sendMessage", chat_id=chat_id, text="❌ پردازش لینک ناموفق بود.", reply_markup=home_keyboard())
             time.sleep(1)
         except Exception as ex:
             print(f"[UPDATE POLL] {ex}", flush=True)
@@ -1128,17 +1194,13 @@ def main():
     db_init()
     start_web_server()
     print("ربات خبری ناکاما ایران روشن شد؛ فقط قابلیت‌های خبری و هوش مصنوعی فعال‌اند.", flush=True)
-    print("بررسی خبرها فقط با فرمان‌های /anime، /hollywood و /onepiece انجام می‌شود.", flush=True)
+    print("پنل شیشه‌ای با /start؛ فقط یک خبرِ امروز در هر درخواست و انتشار با تأیید ادمین.", flush=True)
 
     threading.Thread(target=handle_telegram_updates, daemon=True).start()
 
     while True:
-        try:
-            # فقط خبرهای مبتنی بر Gemini؛ هیچ پست تصادفی یا ثابت زمان‌بندی نمی‌شود.
-            publish_due_news()
-        except Exception as ex:
-            print(f"[MAIN LOOP] {ex}", flush=True)
-        time.sleep(15)
+        # هیچ انتشار خودکاری وجود ندارد؛ انتشار فقط با تأیید یا اصلاح ادمین انجام می‌شود.
+        time.sleep(60)
 
 
 if __name__ == "__main__":
