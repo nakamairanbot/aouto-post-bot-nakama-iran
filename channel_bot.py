@@ -1,21 +1,9 @@
 # -*- coding: utf-8 -*-
-"""
-ربات پست خودکار کانال ناکاما ایران
-
-پست‌های زمان‌بندی‌شده:
-  - خبر روز وان‌پیس (X/Twitter + Gemini، بدون Google Search Grounding)
-  - وان‌پیس تایم
-  - جهان انیمه
-  - دنیای فیلم و سریال
-  - چی ببینیم (فعلاً خالی)
-  - کوییز
-  - نظرسنجی
-"""
+"""ربات اخبار ناکاما ایران؛ دریافت خبر، ترجمه با Gemini و بازبینی/انتشار."""
 
 import html
 import json
 import os
-import random
 import re
 import threading
 import time
@@ -46,19 +34,8 @@ CHANNEL_NAME = "Nakama_Iran"
 CHANNEL_LINK = "https://t.me/nakama_iran"
 TIMEZONE = "Asia/Tehran"
 
-# برای اجرای عادی حتماً False باشد.
-TEST = False
-
-# برای تست اولیه یک بار روی Render، پس از تست موفق خالی‌اش کنید.
-# گزینه‌ها: "onepiece", "onepiece_news", "anime", "movies", "quiz", "poll" یا ""
-TEST_ON_START = "onepiece_news"
-
-# اخبار روز وان‌پیس
-ONEPIECE_NEWS_ENABLED = True
+# تنظیمات هوش مصنوعی و دریافت خبر
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
-ONEPIECE_NEWS_TIME = "10:30"
-NEWS_MAX_SOURCES = 1
-X_FEED_MAX_ITEMS = 1
 
 # فعلاً فقط همین حساب X منبع خبر است.
 # RSSHub پست‌های عمومی X را به RSS تبدیل می‌کند؛ سایت‌های خبری غیرفعال‌اند.
@@ -69,20 +46,6 @@ RSSHUB_INSTANCES = [
     "https://rsshub.rss.tips",
 ]
 X_FEED_PATH = f"/twitter/user/{X_ACCOUNT}/exclude_replies"
-
-# جلوگیری از انتشار دوباره همان خبر در اجراهای بعدی
-NEWS_HISTORY_FILE = "posted_news.json"
-NEWS_HISTORY_LIMIT = 300
-
-TIMES = {
-    "onepiece_news": ONEPIECE_NEWS_TIME,
-    "onepiece": "11:06",
-    "anime": "12:00",
-    "movies": "15:00",
-    "watch": "18:00",
-    "quiz": "20:00",
-    "poll": "22:00",
-}
 
 API = f"https://api.telegram.org/bot{TOKEN}"
 GEMINI_URL = (
@@ -201,165 +164,6 @@ def footer(tag):
         f"{tag}"
     )
 
-
-def read_text_file(name):
-    try:
-        with open(name, encoding="utf-8") as file:
-            return file.read().replace("\r\n", "\n")
-    except FileNotFoundError:
-        raise Exception(f"فایل {name} پیدا نشد. آن را کنار channel_bot.py قرار بده.")
-
-
-def pick_blocks(name, n):
-    """
-    فایل‌های فکت و SBS:
-    هر فکت می‌تواند بین { و } باشد؛ در غیر این صورت با خط خالی جدا شود.
-    """
-    content = read_text_file(name)
-
-    if "{" in content or "}" in content:
-        if content.count("{") != content.count("}"):
-            print(
-                f"[هشدار] تعداد آکولادها در {name} برابر نیست.",
-                flush=True,
-            )
-        blocks = [
-            block.strip()
-            for block in re.findall(r"\{(.*?)\}", content, flags=re.DOTALL)
-        ]
-        blocks = [block for block in blocks if block]
-    else:
-        blocks = [
-            block.strip()
-            for block in re.split(r"\n\s*\n", content)
-            if block.strip()
-        ]
-
-    if not blocks:
-        raise Exception(f"فایل {name} خالی است.")
-    return random.sample(blocks, min(n, len(blocks)))
-
-
-def pick_line(name):
-    """برای فایل‌های کوییز و نظرسنجی، یک خط تصادفی انتخاب می‌کند."""
-    lines = [
-        line.strip()
-        for line in read_text_file(name).split("\n")
-        if line.strip()
-    ]
-    if not lines:
-        raise Exception(f"فایل {name} خالی است.")
-    return random.choice(lines)
-
-
-# =====================================================================
-# پست‌های ثابت قبلی
-# =====================================================================
-
-def post_onepiece():
-    sbs = pick_blocks("onepiece_sbs.txt", 1)[0]
-    facts = pick_blocks("onepiece_facts.txt", 2)
-
-    text = "🔴 <b>وان پیس تایم</b> 🏴‍☠️\n\n"
-    text += "📖 <b>SBS</b>\n🏴‍☠️ " + e(sbs) + "\n\n"
-    text += "💡 <b>فکت‌ها</b>\n"
-    text += "\n\n".join("🏴‍☠️ " + e(fact) for fact in facts)
-
-    result = send_text(text + footer("#وان_پیس #انیمه #مانگا"))
-    if not result or not result.get("ok"):
-        raise Exception("ارسال پست وان‌پیس تایم ناموفق بود.")
-
-
-def post_anime():
-    facts = pick_blocks("anime_facts.txt", 3)
-    text = "🔴 <b>جهان انیمه</b> 🌍\n\n"
-    text += "\n\n".join("🌸 " + e(fact) for fact in facts)
-
-    result = send_text(text + footer("#جهان_انیمه #انیمه #فکت"))
-    if not result or not result.get("ok"):
-        raise Exception("ارسال پست جهان انیمه ناموفق بود.")
-
-
-def post_movies():
-    hollywood = pick_blocks("hollywood_facts.txt", 1)[0]
-    kdrama = pick_blocks("kdrama_facts.txt", 1)[0]
-
-    text = "🔴 <b>دنیای فیلم و سریال</b> 🎬\n\n"
-    text += "🇺🇸 <b>هالیوود</b>\n🍿 " + e(hollywood) + "\n\n"
-    text += "🇰🇷 <b>کی‌درامای</b>\n💖 " + e(kdrama)
-
-    result = send_text(
-        text + footer("#دنیای_فیلم_و_سریال #هالیوود #کیدراما")
-    )
-    if not result or not result.get("ok"):
-        raise Exception("ارسال پست فیلم و سریال ناموفق بود.")
-
-
-def post_watch():
-    # فعلاً خالی است؛ بعداً با TMDB و AniList تکمیل می‌شود.
-    pass
-
-
-def post_quiz():
-    # قالب: سؤال | گزینه ۱ | گزینه ۲ | ... | شماره پاسخ درست
-    parts = [part.strip() for part in pick_line("quiz.txt").split("|")]
-    if len(parts) < 4:
-        raise Exception(
-            "یک خط از quiz.txt ناقص است؛ سؤال، دو گزینه و شماره پاسخ لازم است."
-        )
-
-    question, options, correct = parts[0], parts[1:-1], int(parts[-1]) - 1
-    if not 0 <= correct < len(options):
-        raise Exception(f"شماره پاسخ درست این سؤال نامعتبر است: {question}")
-
-    intro = send_text(
-        "🔴 <b>کوییز امروز</b> 🧠"
-        + footer("#کوییز #انیمه #فیلم_و_سریال")
-    )
-    if not intro or not intro.get("ok"):
-        raise Exception("ارسال عنوان کوییز ناموفق بود.")
-
-    result = tg(
-        "sendPoll",
-        chat_id=CHANNEL,
-        question=question[:300],
-        options=[option[:100] for option in options[:10]],
-        type="quiz",
-        correct_option_id=correct,
-        is_anonymous=True,
-    )
-    if not result or not result.get("ok"):
-        raise Exception("ارسال نظرسنجی کوییز ناموفق بود.")
-
-
-def post_poll():
-    # قالب: سؤال | گزینه ۱ | گزینه ۲ | ...
-    parts = [part.strip() for part in pick_line("poll.txt").split("|")]
-    if len(parts) < 3:
-        raise Exception("خط نظرسنجی باید سؤال و دست‌کم دو گزینه داشته باشد.")
-
-    intro = send_text(
-        "🔴 <b>نظرسنجی امروز</b> 📊"
-        + footer("#نظرسنجی #انیمه #فیلم_و_سریال")
-    )
-    if not intro or not intro.get("ok"):
-        raise Exception("ارسال عنوان نظرسنجی ناموفق بود.")
-
-    result = tg(
-        "sendPoll",
-        chat_id=CHANNEL,
-        question=parts[0][:300],
-        options=[option[:100] for option in parts[1:11]],
-        is_anonymous=True,
-    )
-    if not result or not result.get("ok"):
-        raise Exception("ارسال نظرسنجی ناموفق بود.")
-
-
-# =====================================================================
-# اخبار روز وان‌پیس: X -> RSSHub -> Gemini -> Telegram
-# تصاویر با URL مستقیماً به Telegram سپرده می‌شوند؛ Render فایل تصویر را دانلود نمی‌کند.
-# =====================================================================
 
 def clean_html(value):
     """حذف تگ‌های HTML و تبدیل entityها به متن عادی."""
@@ -565,63 +369,6 @@ def fetch_news_from_feed(feed_url):
         return None
 
 
-def collect_onepiece_news():
-    """نمونه‌های RSSHub را به‌ترتیب امتحان می‌کند و آخرین پست‌های حساب را برمی‌گرداند."""
-    all_news = []
-    seen = set()
-    working_instances = 0
-
-    for instance in RSSHUB_INSTANCES:
-        feed_url = instance.rstrip("/") + X_FEED_PATH
-        items = fetch_news_from_feed(feed_url)
-        if items is None:
-            continue
-        working_instances += 1
-        for item in items:
-            link = item["link"]
-            if link not in seen:
-                seen.add(link)
-                all_news.append(item)
-        # اگر یک نمونه فید معتبر و دارای پست ارائه کرد، برای کاهش درخواست‌ها متوقف شو.
-        if items:
-            break
-
-    all_news.sort(key=lambda item: item["published"], reverse=True)
-    if working_instances == 0:
-        print(
-            "[X/RSS] همه نمونه‌های RSSHub ناموفق بودند. احتمالاً مسیر X به احراز هویت "
-            "TWITTER_AUTH_TOKEN نیاز دارد یا نمونه‌ها دسترسی X ندارند.",
-            flush=True,
-        )
-    elif not all_news:
-        print("[X/RSS] فید معتبر بود اما پست قابل‌استفاده‌ای برنگرداند.", flush=True)
-
-    print(f"[X/RSS] مجموع پست‌های قابل‌استفاده: {len(all_news)}", flush=True)
-    return all_news[:100]
-
-
-def load_news_history():
-    try:
-        with open(NEWS_HISTORY_FILE, encoding="utf-8") as file:
-            data = json.load(file)
-        if isinstance(data, list):
-            return set(str(item) for item in data)
-    except FileNotFoundError:
-        return set()
-    except Exception as ex:
-        print(f"[هشدار] خواندن سابقه خبرها ناموفق بود: {ex}", flush=True)
-    return set()
-
-
-def save_news_history(history):
-    try:
-        values = list(history)[-NEWS_HISTORY_LIMIT:]
-        with open(NEWS_HISTORY_FILE, "w", encoding="utf-8") as file:
-            json.dump(values, file, ensure_ascii=False, indent=2)
-    except Exception as ex:
-        print(f"[هشدار] ذخیره سابقه خبرها ناموفق بود: {ex}", flush=True)
-
-
 def _extract_gemini_text(response):
     """متن پاسخ Gemini را با کنترل خطا استخراج می‌کند."""
     try:
@@ -677,243 +424,10 @@ def _parse_news_json(raw):
     return {"title": title, "summary": body}
 
 
-def generate_onepiece_news():
-    """یک خبر تازه را انتخاب می‌کند؛ Gemini فقط همان خبر را خلاصه می‌کند."""
-    if not GEMINI_KEY:
-        raise Exception("متغیر GEMINI_KEY در Environment Variables تنظیم نشده است.")
-
-    all_news = collect_onepiece_news()
-    if not all_news:
-        print("[اخبار وان‌پیس] پست تازه‌ای از حساب X پیدا نشد؛ پستی ارسال نمی‌شود.", flush=True)
-        return None
-
-    history = load_news_history()
-    fresh_news = [item for item in all_news if item["link"] not in history]
-    if not fresh_news:
-        print("[اخبار وان‌پیس] پست‌های X قبلاً منتشر شده‌اند؛ پست تکراری ارسال نمی‌شود.", flush=True)
-        return None
-
-    # جدیدترین پست منتشرنشده انتخاب می‌شود؛ محدودیت ۷۲ ساعت یا انتخاب پست قدیمی‌تر نداریم.
-    selected = fresh_news[0]
-    if len(selected.get("description", "").strip()) < 25:
-        print("[اخبار وان‌پیس] آخرین پست متن کافی ندارد؛ برای جلوگیری از خبرسازی منتشر نشد.", flush=True)
-        return None
-    if len(selected.get("description", "")) < 80:
-        print("[اخبار وان‌پیس] آخرین پست کوتاه است؛ Gemini فقط در صورت کفایت اطلاعات اجازه انتشار دارد.", flush=True)
-
-    published = parse_feed_date(selected.get("published"))
-    published_text = (
-        published.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y-%m-%d %H:%M")
-        if published else "نامشخص"
-    )
-    source_text = (
-        f"عنوان اصلی: {selected['title']}\n"
-        f"متن پست در X: {selected['description']}\n"
-        f"زمان انتشار: {published_text}\n"
-        f"حساب منبع: {selected.get('source', '')}"
-    )
-
-    prompt = f"""
-تو مترجم فارسی پست‌های حساب X برای کانال ناکاما ایران هستی.
-متن منبع را به فارسی روان و دقیق ترجمه کن؛ آن را خلاصه نکن و اطلاعاتی به آن اضافه نکن.
-متن منبع:
-{source_text}
-
-قواعد قطعی:
-- فقط محتوای خود پست را ترجمه کن؛ نام‌ها، عددها، لینک‌ها و جزئیات را حفظ کن.
-- اگر بخشی مبهم یا ناخواناست، حدس نزن.
-- اگر متن منبع صرفاً تبلیغ، لینک بدون توضیح، یا متن غیرقابل‌فهم است، مقدار هر دو فیلد را NO_VERIFIED_NEWS برگردان.
-- عنوان کوتاه و خنثی باشد؛ از خودت خبر یا تیتر ساختگی اضافه نکن.
-- فیلد summary ترجمه کامل متن پست باشد؛ حتی اگر کوتاه است.
-- خروجی فقط یک JSON معتبر با همین ساختار باشد و هیچ متن یا Markdown دیگری نداشته باشد:
-{{"title":"ترجمه پست @pewpiece","summary":"ترجمه فارسی متن پست"}}
-""".strip()
-
-    def ask_gemini(instruction):
-        return gemini_request({
-            "contents": [{"parts": [{"text": instruction}]}],
-            "generationConfig": {
-                "temperature": 0.2,
-                "maxOutputTokens": 2048,
-                "responseMimeType": "application/json",
-            },
-        })
-
-    raw = ask_gemini(prompt)
-    print("[Gemini RAW]", repr(raw), flush=True)
-    parsed = _parse_news_json(raw)
-
-    if "NO_VERIFIED_NEWS" in raw or parsed is None:
-        print("[اخبار وان‌پیس] خبر قابل‌اتکا یا خروجی استاندارد تولید نشد؛ پستی ارسال نمی‌شود.", flush=True)
-        return None
-
-    return parsed, selected
-
-
-def post_onepiece_news():
-    """انتشار یک خبر مستقل با منبع دقیق و قالب HTML امن تلگرام."""
-    result = generate_onepiece_news()
-    if result is None:
-        return
-
-    news, source = result
-    published = parse_feed_date(source.get("published"))
-    date_label = (
-        published.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y/%m/%d")
-        if published else ""
-    )
-
-    safe_url = html.escape(source["link"], quote=True)
-    safe_title = e(source["title"][:150])
-    caption = (
-        "📰 <b>اخبار روز وان‌پیس</b> 🏴‍☠️\n\n"
-        f"<b>{e(news['title'])}</b>\n\n"
-        f"{e(news['summary'])}"
-    )
-    followup = (
-        (f"🗓 تاریخ انتشار: {e(date_label)}\n" if date_label else "")
-        + footer("#اخبار_وان_پیس #وان_پیس #انیمه")
-    )
-    message = caption + "\n\n" + followup
-
-    result = send_news_with_images(
-        caption, source.get("image_urls", []), message, followup,
-        video_url=source.get("video_url", ""),
-    )
-    if not result or not result.get("ok"):
-        raise Exception("ارسال پست اخبار وان‌پیس به تلگرام موفق نبود.")
-
-    history = load_news_history()
-    history.add(source["link"])
-    save_news_history(history)
-    print("[اخبار وان‌پیس] یک پست کامل با منبع دقیق با موفقیت ارسال شد.", flush=True)
 
 
 # =====================================================================
-# زمان‌بندی
-# =====================================================================
-
-def build_schedule():
-    schedule = {
-        TIMES["onepiece"]: post_onepiece,
-        TIMES["anime"]: post_anime,
-        TIMES["movies"]: post_movies,
-        TIMES["watch"]: post_watch,
-        TIMES["quiz"]: post_quiz,
-        TIMES["poll"]: post_poll,
-    }
-
-    if ONEPIECE_NEWS_ENABLED:
-        schedule[TIMES["onepiece_news"]] = post_onepiece_news
-
-    return schedule
-
-
-# =====================================================================
-# سرور کوچک برای Render Web Service
-# =====================================================================
-
-class PingHandler(BaseHTTPRequestHandler):
-    def _ok(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.end_headers()
-
-    def do_GET(self):
-        self._ok()
-        self.wfile.write(b"OK")
-
-    def do_HEAD(self):
-        self._ok()
-
-    def log_message(self, *args):
-        pass
-
-
-def start_web_server():
-    port = int(os.environ.get("PORT", "10000"))
-    server = HTTPServer(("0.0.0.0", port), PingHandler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"سرور کوچک روی پورت {port} روشن شد.", flush=True)
-
-
-# =====================================================================
-# اجرای اصلی
-# =====================================================================
-
-def main():
-    if not TOKEN:
-        raise RuntimeError(
-            "متغیر BOT_TOKEN تنظیم نشده است. آن را در Environment Variables قرار بده."
-        )
-
-    schedule = build_schedule()
-
-    if TEST:
-        for func in schedule.values():
-            try:
-                func()
-            except Exception as ex:
-                print(f"[خطا] {func.__name__}: {ex}", flush=True)
-        print("تست تمام شد.", flush=True)
-        return
-
-    start_web_server()
-    print("ربات روشن شد.", flush=True)
-
-    if TEST_ON_START:
-        funcs = {
-            "onepiece": post_onepiece,
-            "onepiece_news": post_onepiece_news,
-            "anime": post_anime,
-            "movies": post_movies,
-            "quiz": post_quiz,
-            "poll": post_poll,
-        }
-
-        if TEST_ON_START in funcs:
-            print(
-                f"تست: فرستادن پست {TEST_ON_START} ...",
-                flush=True,
-            )
-            try:
-                funcs[TEST_ON_START]()
-                print("تست انجام شد.", flush=True)
-            except Exception as ex:
-                print(f"[خطا] تست: {ex}", flush=True)
-        else:
-            print(
-                f"[خطا] مقدار TEST_ON_START نامعتبر است: {TEST_ON_START}",
-                flush=True,
-            )
-
-    done = set()
-
-    while True:
-        now = datetime.now(ZoneInfo(TIMEZONE))
-        today = now.strftime("%Y-%m-%d")
-        current_time = now.strftime("%H:%M")
-
-        # فقط اجرای‌های مربوط به امروز نگه داشته شوند.
-        done = {item for item in done if item[0] == today}
-
-        if current_time in schedule and (today, current_time) not in done:
-            done.add((today, current_time))
-            try:
-                schedule[current_time]()
-            except Exception as ex:
-                print(
-                    f"[خطا] {schedule[current_time].__name__}: {ex}",
-                    flush=True,
-                )
-
-        time.sleep(20)
-
-
-
-
-# =====================================================================
-# سامانه چندمنبعی خبر + انتشار مستقیم با فرمان ادمین + دیتابیس پایدار PostgreSQL
+# سامانه خبر چندمنبعی + Gemini + بازبینی و انتشار
 # =====================================================================
 
 REVIEW_CHAT_ID = os.environ.get("REVIEW_CHAT_ID", "").strip()
@@ -934,7 +448,6 @@ NEWS_SOURCES = [
         "key": "hollywood",
         "name": "فیلم و سریال",
         "account": "DiscussingFilm",
-        "time": "09:00",
         "hashtags": "#اخبار_فیلم #اخبار_سریال #هالیوود",
         "heading": "🎬 اخبار فیلم و سریال",
     },
@@ -942,7 +455,6 @@ NEWS_SOURCES = [
         "key": "onepiece",
         "name": "وان‌پیس",
         "account": "pewpiece",
-        "time": "13:00",
         "hashtags": "#اخبار_وان_پیس #وان_پیس #انیمه",
         "heading": "🏴‍☠️ اخبار روز وان‌پیس",
     },
@@ -950,7 +462,6 @@ NEWS_SOURCES = [
         "key": "anime",
         "name": "انیمه",
         "account": "Crunchyroll",
-        "time": "18:00",
         "hashtags": "#اخبار_انیمه #انیمه",
         "heading": "🎌 اخبار انیمه",
     },
@@ -1582,6 +1093,32 @@ def handle_telegram_updates():
 
 
 
+class PingHandler(BaseHTTPRequestHandler):
+    def _ok(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+
+    def do_GET(self):
+        self._ok()
+        self.wfile.write(b"OK")
+
+    def do_HEAD(self):
+        self._ok()
+
+    def log_message(self, *args):
+        pass
+
+
+def start_web_server():
+    port = int(os.environ.get("PORT", "10000"))
+    server = HTTPServer(("0.0.0.0", port), PingHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"سرور کوچک روی پورت {port} روشن شد.", flush=True)
+
+
+
+
 def main():
     if not TOKEN:
         raise RuntimeError("BOT_TOKEN در Environment Variables تنظیم نشده است.")
@@ -1590,39 +1127,15 @@ def main():
 
     db_init()
     start_web_server()
-    print("ربات چندمنبعی ناکاما ایران روشن شد.", flush=True)
+    print("ربات خبری ناکاما ایران روشن شد؛ فقط قابلیت‌های خبری و هوش مصنوعی فعال‌اند.", flush=True)
     print("بررسی خبرها فقط با فرمان‌های /anime، /hollywood و /onepiece انجام می‌شود.", flush=True)
 
     threading.Thread(target=handle_telegram_updates, daemon=True).start()
 
-    # تست اولیه قدیمی عمداً غیرفعال است تا با هر Restart خبر آزمایشی نفرستد.
-    if TEST_ON_START:
-        print("[INFO] TEST_ON_START در این نسخه نادیده گرفته می‌شود؛ تست خبر فقط با اجرای دستی انجام شود.", flush=True)
-
     while True:
         try:
-            # خبرهای جدید فقط با فرمان دستی و همان لحظه منتشر می‌شوند؛ صف قدیمی دو ساعته اجرا نمی‌شود.
-            # حفظ زمان‌بندی‌های قبلی محتوای ثابت
-            now = datetime.now(ZoneInfo(TIMEZONE))
-            today = now.strftime("%Y-%m-%d")
-            current_time = now.strftime("%H:%M")
-            if not hasattr(main, "done"):
-                main.done = set()
-            main.done = {x for x in main.done if x[0] == today}
-            old_schedule = {
-                TIMES["onepiece"]: post_onepiece,
-                TIMES["anime"]: post_anime,
-                TIMES["movies"]: post_movies,
-                TIMES["watch"]: post_watch,
-                TIMES["quiz"]: post_quiz,
-                TIMES["poll"]: post_poll,
-            }
-            # خبرها فقط با فرمان دستی اجرا می‌شوند؛ پس زمان‌بندی محتوای ثابت قبلی بدون تداخل حفظ می‌شود.
-            if current_time in old_schedule:
-                marker = (today, current_time)
-                if marker not in main.done:
-                    main.done.add(marker)
-                    old_schedule[current_time]()
+            # فقط خبرهای مبتنی بر Gemini؛ هیچ پست تصادفی یا ثابت زمان‌بندی نمی‌شود.
+            publish_due_news()
         except Exception as ex:
             print(f"[MAIN LOOP] {ex}", flush=True)
         time.sleep(15)
