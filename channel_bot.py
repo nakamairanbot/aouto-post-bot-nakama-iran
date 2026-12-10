@@ -469,7 +469,7 @@ def fetch_news_from_feed(feed_url):
                 "User-Agent": "Mozilla/5.0 (compatible; NakamaIranNewsBot/1.0)",
                 "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
             },
-            timeout=18,
+            timeout=35,
             allow_redirects=True,
         )
         response.raise_for_status()
