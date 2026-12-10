@@ -1165,6 +1165,60 @@ def review_message_text(source, item, title, body):
     )
 
 
+def process_direct_x_link(post_url):
+    """یک پست مشخص X را از روی لینک می‌خواند؛ هیچ تایم‌لاین/کانالی بررسی نمی‌شود."""
+    global X_ACCOUNT, X_FEED_PATH
+    match = re.search(
+        r"(?:https?://)?(?:www\.)?(?:x\.com|twitter\.com)/([A-Za-z0-9_]+)/status/(\d+)",
+        post_url.strip(), re.IGNORECASE,
+    )
+    if not match:
+        raise ValueError("لینک معتبر X نیست. لینک باید شبیه https://x.com/username/status/123 باشد.")
+
+    account, status_id = match.group(1), match.group(2)
+    source = {
+        "key": f"direct_{account.lower()}",
+        "name": f"پست مستقیم از @{account}",
+        "account": account,
+        "hashtags": "#اخبار #انیمه #فیلم_و_سریال",
+        "heading": "📰 خبر از لینک ارسالی",
+    }
+    X_ACCOUNT = account
+    X_FEED_PATH = f"/twitter/tweet/{account}/status/{status_id}"
+    items = None
+    last_error = None
+    for instance in RSSHUB_INSTANCES:
+        try:
+            items = fetch_news_from_feed(instance.rstrip("/") + X_FEED_PATH)
+            if items:
+                break
+        except Exception as ex:
+            last_error = ex
+    if not items:
+        raise RuntimeError(f"دریافت پست از روی لینک ناموفق بود. {last_error or ''}")
+
+    # فقط همان پست با شناسه لینک پذیرفته می‌شود؛ هیچ حسابی اسکن نمی‌شود.
+    item = next((x for x in items if status_id in x.get("link", "")), items[0])
+    item["link"] = f"https://x.com/{account}/status/{status_id}"
+    if db_is_seen(source["key"], item["link"]):
+        return 0
+
+    translated = translate_source_item(source, item)
+    if translated is None:
+        db_add_seen(source["key"], item)
+        return 0
+    review_text = review_message_text(source, item, translated["title"], translated["summary"])
+    sent = tg(
+        "sendMessage", chat_id=REVIEW_CHAT_ID, text=review_text,
+        parse_mode="HTML", disable_web_page_preview=False,
+    )
+    if not sent or not sent.get("ok"):
+        raise RuntimeError("ارسال پست به گروه بازبینی ناموفق بود.")
+    db_save_pending(source, item, translated["title"], translated["summary"], sent["result"]["message_id"])
+    db_add_seen(source["key"], item)
+    return 1
+
+
 def process_source(source):
     print(f"[NEWS] بررسی دستی @{source['account']}", flush=True)
     items = fetch_source_news(source)
@@ -1200,6 +1254,13 @@ def publish_due_news():
     for row in db_get_due_pending():
         row_id, source_key, post_url, title, body, image_urls, video_url = row
         source = next((x for x in NEWS_SOURCES if x["key"] == source_key), None)
+        if source is None and source_key.startswith("direct_"):
+            account = source_key[len("direct_"):]
+            source = {
+                "key": source_key, "name": f"پست مستقیم از @{account}",
+                "account": account, "hashtags": "#اخبار #انیمه #فیلم_و_سریال",
+                "heading": "📰 خبر از لینک ارسالی",
+            }
         if source is None:
             db_mark_pending_done(row_id, "error")
             continue
@@ -1267,6 +1328,32 @@ def handle_telegram_updates():
                             print(f"[COMMAND ERROR] {command}: {ex}", flush=True)
                             tg("sendMessage", chat_id=chat_id, text="❌ هنگام بررسی منبع خطایی رخ داد. لاگ Render را بررسی کن.")
                         continue
+
+                # لینک مستقیم X در گفت‌وگوی خصوصی ادمین یا گروه بازبینی:
+                # فقط همان پست بررسی می‌شود و هیچ‌یک از فیدهای حساب‌ها اسکن نمی‌شوند.
+                direct_link = re.search(
+                    r"https?://(?:www\.)?(?:x\.com|twitter\.com)/[A-Za-z0-9_]+/status/\d+",
+                    text_value,
+                    re.IGNORECASE,
+                )
+                if direct_link:
+                    is_review_group = chat_id == str(REVIEW_CHAT_ID)
+                    is_authorized_private = chat.get("type") == "private" and sender_id in ADMIN_USER_IDS
+                    if not (is_review_group or is_authorized_private):
+                        tg("sendMessage", chat_id=chat_id, text="⛔ فقط ادمین مجاز می‌تواند لینک خبر ارسال کند.")
+                        continue
+                    tg("sendMessage", chat_id=chat_id, text="🔎 لینک دریافت شد؛ فقط همان پست را بررسی می‌کنم...")
+                    try:
+                        count = process_direct_x_link(direct_link.group(0))
+                        result_text = (
+                            "✅ پست به گروه بازبینی ارسال شد؛ پس از دو ساعت منتشر می‌شود مگر اینکه اصلاحش کنی."
+                            if count else "ℹ️ پست جدیدی برای صف بازبینی ثبت نشد؛ ممکن است قبلاً بررسی شده یا محتوای قابل ترجمه نداشته باشد."
+                        )
+                        tg("sendMessage", chat_id=chat_id, text=result_text)
+                    except Exception as ex:
+                        print(f"[DIRECT LINK ERROR] {ex}", flush=True)
+                        tg("sendMessage", chat_id=chat_id, text="❌ بررسی لینک ناموفق بود. لینک X را بررسی کن و لاگ Render را ببین.")
+                    continue
 
                 # اصلاح متن خبر با Reply به پیام اصلی ربات در گروه بازبینی
                 corrected = message.get("text") or message.get("caption")
