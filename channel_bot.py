@@ -53,7 +53,7 @@ ONEPIECE_NEWS_ENABLED = True
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
 ONEPIECE_NEWS_TIME = "10:30"
 NEWS_MAX_SOURCES = 1
-X_FEED_MAX_ITEMS = 20
+X_FEED_MAX_ITEMS = 1
 
 # فعلاً فقط همین حساب X منبع خبر است.
 # RSSHub پست‌های عمومی X را به RSS تبدیل می‌کند؛ سایت‌های خبری غیرفعال‌اند.
@@ -61,12 +61,7 @@ X_ACCOUNT = "0nePieceNews_"  # حرف اول نام کاربری عدد صفر �
 # چند نمونه عمومی RSSHub؛ اگر یکی در دسترس نبود، بعدی امتحان می‌شود.
 # این‌ها فقط آینه‌های یک منبع‌اند؛ تنها حساب خبری همان X_ACCOUNT است.
 RSSHUB_INSTANCES = [
-    "https://rsshub.app",
-    "https://rsshub.rssforever.com",
-    "https://hub.slarker.me",
-    "https://rsshub.pseudoyu.com",
     "https://rsshub.rss.tips",
-    "https://rss.owo.nz",
 ]
 X_FEED_PATH = f"/twitter/user/{X_ACCOUNT}/exclude_replies"
 
@@ -699,12 +694,6 @@ def generate_onepiece_news():
 
     raw = ask_gemini(prompt)
     parsed = _parse_news_json(raw)
-
-    if parsed is None and "NO_VERIFIED_NEWS" not in raw:
-        print("[اخبار وان‌پیس] خروجی اول ناقص/نامعتبر بود؛ یک بار بازتولید می‌شود.", flush=True)
-        retry_prompt = prompt + "\n\nتوجه: خروجی قبلی معتبر نبود. JSON را کامل، با ۳ تا ۵ جمله تمام‌شده و بدون قطع‌شدن تولید کن."
-        raw = ask_gemini(retry_prompt)
-        parsed = _parse_news_json(raw)
 
     if "NO_VERIFIED_NEWS" in raw or parsed is None:
         print("[اخبار وان‌پیس] خبر قابل‌اتکا یا خروجی استاندارد تولید نشد؛ پستی ارسال نمی‌شود.", flush=True)
