@@ -1342,12 +1342,121 @@ def show_ai_choice(chat_id, source, message=None):
            reply_markup=ai_choice_keyboard(source["key"]))
 
 
+POLL_FEEDS = {
+    "crunchyroll": {"name": "Crunchyroll News", "url": "https://cr-news-api-service.prd.crunchyrollsvc.com/v1/en-US/rss"},
+    "ann": {"name": "Anime News Network", "url": "https://www.animenewsnetwork.com/news/rss.xml?ann-edition=w"},
+}
+
+
+def fetch_poll_article(source_key):
+    """آخرین مقاله مناسب را از RSS رسمی/منتشرشده منبع دریافت می‌کند."""
+    source = POLL_FEEDS[source_key]
+    response = requests.get(source["url"], headers={"User-Agent": "Mozilla/5.0 NakamaIranBot/1.0"}, timeout=(15, 35))
+    response.raise_for_status()
+    root = ET.fromstring(response.content)
+    items = root.findall(".//item")
+    if not items:
+        items = root.findall(".//{http://www.w3.org/2005/Atom}entry")
+    for item in items[:8]:
+        title = get_xml_text(item, ["title", "{http://www.w3.org/2005/Atom}title"])
+        link = get_xml_text(item, ["link"])
+        if not link:
+            link_el = item.find("{http://www.w3.org/2005/Atom}link")
+            link = link_el.attrib.get("href", "") if link_el is not None else ""
+        desc = get_xml_text(item, ["description", "{http://purl.org/rss/1.0/modules/content/}encoded", "{http://www.w3.org/2005/Atom}summary", "{http://www.w3.org/2005/Atom}content"])
+        desc = clean_html(desc)
+        if not title or not link:
+            continue
+        article_text = desc
+        # تلاش برای دریافت متن کامل مقاله؛ در صورت محدودیت، از خلاصه RSS استفاده می‌شود.
+        try:
+            page = requests.get(link, headers={"User-Agent": "Mozilla/5.0 (compatible; NakamaIranBot/1.0)"}, timeout=(12, 25))
+            if page.ok:
+                raw = page.text
+                raw = re.sub(r"(?is)<(script|style|nav|footer|header|aside)[^>]*>.*?</\1>", " ", raw)
+                blocks = re.findall(r"(?is)<(?:article|main)[^>]*>(.*?)</(?:article|main)>", raw)
+                if blocks:
+                    candidate = clean_html(" ".join(blocks))
+                    if len(candidate) > len(article_text):
+                        article_text = candidate
+        except Exception as ex:
+            print(f"[POLL ARTICLE FETCH] {link}: {ex}", flush=True)
+        if len(article_text) >= 80:
+            return {"title": clean_html(title)[:400], "text": article_text[:10000], "url": link, "source": source["name"]}
+    raise RuntimeError(f"{source['name']} فید معتبری دارد اما مقاله قابل‌استفاده‌ای پیدا نشد.")
+
+
+def generate_poll_question(article, provider="gemini"):
+    prompt = f"""از مقاله زیر یک سؤال چهارگزینه‌ای دقیق و جذاب برای مخاطبان فارسی‌زبان انیمه بساز.
+فقط از اطلاعاتی استفاده کن که صریحاً در مقاله آمده؛ اگر مقاله برای سؤال قابل‌اتکا کافی نیست، NO_VALID_QUESTION برگردان.
+سؤال باید مستقل و قابل‌فهم باشد. چهار گزینه کوتاه و متمایز باشند و فقط یک پاسخ درست داشته باشند.
+پاسخ درست را با correct_option به‌صورت عدد صفر تا سه مشخص کن. explanation یک توضیح کوتاه درباره دلیل پاسخ درست باشد.
+عنوان مقاله: {article['title']}
+متن مقاله: {article['text']}
+خروجی فقط JSON معتبر:
+{{"question":"...؟","options":["...","...","...","..."],"correct_option":0,"explanation":"..."}}"""
+    if provider == "gemini":
+        if not GEMINI_KEY:
+            raise RuntimeError("GEMINI_KEY تنظیم نشده است.")
+        raw = gemini_request({"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1024, "responseMimeType": "application/json"}})
+    elif provider == "sambanova":
+        raw = sambanova_request(prompt)
+    elif provider == "cloudflare":
+        raw = cloudflare_request(prompt)
+    else:
+        raise ValueError("موتور هوش مصنوعی نامعتبر است.")
+    if "NO_VALID_QUESTION" in raw:
+        raise RuntimeError("مقاله انتخاب‌شده اطلاعات کافی برای ساخت سؤال دقیق نداشت.")
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I)
+    data = json.loads(cleaned)
+    question = str(data.get("question", "")).strip()
+    options = data.get("options")
+    correct = data.get("correct_option")
+    if not question or not isinstance(options, list) or len(options) != 4 or not all(isinstance(x, str) and x.strip() for x in options) or correct not in range(4):
+        raise RuntimeError("ساختار سؤال تولیدشده معتبر نبود؛ دوباره امتحان کن.")
+    return {"question": question[:300], "options": [x.strip()[:100] for x in options], "correct_option": correct, "explanation": str(data.get("explanation", ""))[:200], "article": article}
+
+
+def poll_source_keyboard():
+    return {"inline_keyboard": [
+        [{"text": "📰 Crunchyroll News", "callback_data": "pollsource:crunchyroll"}],
+        [{"text": "📰 Anime News Network", "callback_data": "pollsource:ann"}],
+        [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
+    ]}
+
+
+def poll_ai_keyboard(source_key):
+    return {"inline_keyboard": [
+        [{"text": "✨ Gemini (اصلی)", "callback_data": f"pollai:gemini:{source_key}"}],
+        [{"text": "⚡ SambaNova", "callback_data": f"pollai:sambanova:{source_key}"}],
+        [{"text": "☁️ Cloudflare AI", "callback_data": f"pollai:cloudflare:{source_key}"}],
+        [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
+    ]}
+
+
+def build_poll_preview(poll):
+    labels = ["A", "B", "C", "D"]
+    lines = ["📊 <b>پیش‌نمایش نظرسنجی ناکاما ایران</b>", "━━━━━━━━━━━━━━", "", f"❓ <b>{e(poll['question'])}</b>", ""]
+    lines += [f"{labels[i]}) {e(option)}" for i, option in enumerate(poll["options"])]
+    lines += ["", f"✅ پاسخ صحیح: گزینه {labels[poll['correct_option']]}"]
+    if poll.get("explanation"):
+        lines += [f"💡 توضیح: {e(poll['explanation'])}"]
+    lines += ["", f"📚 منبع: {e(poll['article']['source'])}", f"🔗 {e(poll['article']['url'])}", "", "با تأیید تو به‌صورت Quiz Poll در کانال منتشر می‌شود."]
+    return "\n".join(lines)
+
+
+def publish_quiz_poll(poll):
+    result = tg("sendPoll", chat_id=CHANNEL, question=poll["question"], options=poll["options"], type="quiz", correct_option_id=poll["correct_option"], explanation=poll.get("explanation", "")[:200], is_anonymous=True)
+    return bool(result and result.get("ok"))
+
+
 def home_keyboard():
     return {"inline_keyboard": [
         [{"text": "🏴‍☠️ اخبار وان‌پیس", "callback_data": "source:onepiece"}],
         [{"text": "🎌 اخبار انیمه", "callback_data": "source:anime"}],
         [{"text": "🎬 اخبار هالیوود", "callback_data": "source:hollywood"}],
         [{"text": "🔗 پست با لینک منتخب", "callback_data": "direct_link"}],
+        [{"text": "📊 ساخت نظرسنجی انیمه", "callback_data": "make_poll"}],
         [{"text": "📋 پست‌های منتشرنشده امروز", "callback_data": "today_pending"}],
     ]}
 
@@ -1400,6 +1509,56 @@ def handle_telegram_updates():
                         db_set_state(f"direct_link_value_{sender_id}", "")
                         tg("answerCallbackQuery", callback_query_id=callback_query["id"])
                         show_home(chat_id, msg)
+                    elif data_value == "make_poll":
+                        tg("answerCallbackQuery", callback_query_id=callback_query["id"])
+                        tg("sendMessage", chat_id=chat_id, text="📚 منبع مقاله برای ساخت سؤال را انتخاب کن:", reply_markup=poll_source_keyboard())
+                    elif data_value.startswith("pollsource:"):
+                        source_key = data_value.split(":", 1)[1]
+                        if source_key not in POLL_FEEDS:
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="منبع نامعتبر است.", show_alert=True)
+                        else:
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"])
+                            tg("sendMessage", chat_id=chat_id, text=f"🤖 مقاله از {POLL_FEEDS[source_key]['name']} دریافت می‌شود. هوش مصنوعی را انتخاب کن:", reply_markup=poll_ai_keyboard(source_key))
+                    elif data_value.startswith("pollai:"):
+                        parts = data_value.split(":", 2)
+                        if len(parts) != 3 or parts[1] not in ("gemini", "sambanova", "cloudflare") or parts[2] not in POLL_FEEDS:
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="انتخاب نامعتبر است.", show_alert=True)
+                        else:
+                            provider, source_key = parts[1], parts[2]
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="در حال ساخت سؤال...")
+                            try:
+                                article = fetch_poll_article(source_key)
+                                poll = generate_poll_question(article, provider)
+                                db_set_state(f"pending_poll_{sender_id}", json.dumps(poll, ensure_ascii=False))
+                                keyboard = {"inline_keyboard": [
+                                    [{"text": "✅ تأیید و انتشار نظرسنجی", "callback_data": "pollapprove"}],
+                                    [{"text": "❌ رد سؤال", "callback_data": "pollreject"}],
+                                    [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
+                                ]}
+                                tg("sendMessage", chat_id=chat_id, text=build_poll_preview(poll), parse_mode="HTML", reply_markup=keyboard, disable_web_page_preview=True)
+                            except Exception as ex:
+                                print(f"[POLL GENERATION ERROR] {source_key}/{provider}: {ex}", flush=True)
+                                tg("sendMessage", chat_id=chat_id, text=f"❌ ساخت نظرسنجی ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
+                    elif data_value in ("pollapprove", "pollreject"):
+                        raw_poll = db_get_state(f"pending_poll_{sender_id}", "")
+                        if not raw_poll:
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="نظرسنجی در انتظار بررسی پیدا نشد.", show_alert=True)
+                        elif data_value == "pollreject":
+                            db_set_state(f"pending_poll_{sender_id}", "")
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="سؤال رد شد.")
+                            tg("editMessageReplyMarkup", chat_id=chat_id, message_id=msg.get("message_id"), reply_markup={"inline_keyboard": []})
+                        else:
+                            try:
+                                poll = json.loads(raw_poll)
+                                if publish_quiz_poll(poll):
+                                    db_set_state(f"pending_poll_{sender_id}", "")
+                                    tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="✅ نظرسنجی منتشر شد.")
+                                    tg("editMessageReplyMarkup", chat_id=chat_id, message_id=msg.get("message_id"), reply_markup={"inline_keyboard": []})
+                                    tg("sendMessage", chat_id=chat_id, text="✅ نظرسنجی در کانال منتشر شد.", reply_markup=home_keyboard())
+                                else:
+                                    tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="انتشار ناموفق بود؛ دوباره تلاش کن.", show_alert=True)
+                            except Exception as ex:
+                                tg("answerCallbackQuery", callback_query_id=callback_query["id"], text=f"خطا: {str(ex)[:150]}", show_alert=True)
                     elif data_value == "today_pending":
                         tg("answerCallbackQuery", callback_query_id=callback_query["id"])
                         show_today_pending(chat_id)
