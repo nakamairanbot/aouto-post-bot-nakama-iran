@@ -53,7 +53,7 @@ ONEPIECE_NEWS_ENABLED = True
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
 ONEPIECE_NEWS_TIME = "10:30"
 NEWS_LOOKBACK_HOURS = 72
-NEWS_MAX_SOURCES = 3
+NEWS_MAX_SOURCES = 1
 
 # RSSهای عمومی رسانه‌ها؛ هیچ Google Search Grounding استفاده نمی‌شود.
 NEWS_FEEDS = [
@@ -501,8 +501,56 @@ def save_news_history(history):
         print(f"[هشدار] ذخیره سابقه خبرها ناموفق بود: {ex}", flush=True)
 
 
+def _extract_gemini_text(response):
+    """متن پاسخ Gemini را با کنترل خطا استخراج می‌کند."""
+    try:
+        data = response.json()
+    except ValueError:
+        raise Exception(f"پاسخ Gemini قابل‌خواندن نیست (HTTP {response.status_code}).")
+
+    if not response.ok:
+        message = data.get("error", {}).get("message", str(data))
+        raise Exception(f"خطای Gemini (HTTP {response.status_code}): {message[:500]}")
+
+    try:
+        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except (KeyError, IndexError, TypeError):
+        raise Exception("Gemini متن قابل‌استفاده‌ای برنگرداند.")
+
+
+def _parse_news_json(raw):
+    """JSON خروجی مدل را استخراج و اعتبارسنجی اولیه می‌کند."""
+    cleaned = raw.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE)
+    try:
+        obj = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return None
+
+    if not isinstance(obj, dict):
+        return None
+    title = re.sub(r"\s+", " ", str(obj.get("title", ""))).strip()
+    body = re.sub(r"\s+", " ", str(obj.get("summary", ""))).strip()
+    if not title or not body:
+        return None
+
+    # خروجی باید یک خبر کامل باشد، نه تیتر یا جمله نیمه‌کاره.
+    sentences = [x for x in re.split(r"(?<=[.!؟])\s+", body) if x.strip()]
+    if len(title) < 12 or len(title) > 130:
+        return None
+    if len(body) < 220 or len(body) > 1000:
+        return None
+    if not 3 <= len(sentences) <= 6:
+        return None
+    if body[-1] not in ".!?؟»”\"'":
+        return None
+    if re.search(r"(?:\.\.\.|…|\b(?:و|اما|که|برای|از|با))\s*$", body):
+        return None
+    return {"title": title, "summary": body}
+
+
 def generate_onepiece_news():
-    """خبرهای RSS را به Gemini می‌دهد تا یک پست فارسی بسازد."""
+    """یک خبر تازه را انتخاب می‌کند؛ Gemini فقط همان خبر را خلاصه می‌کند."""
     if not GEMINI_KEY:
         raise Exception("متغیر GEMINI_KEY در Environment Variables تنظیم نشده است.")
 
@@ -513,132 +561,115 @@ def generate_onepiece_news():
 
     history = load_news_history()
     fresh_news = [item for item in all_news if item["link"] not in history]
-
     if not fresh_news:
-        print(
-            "[اخبار وان‌پیس] خبرهای RSS قبلاً منتشر شده‌اند؛ پست تکراری ارسال نمی‌شود.",
-            flush=True,
-        )
+        print("[اخبار وان‌پیس] خبرهای RSS قبلاً منتشر شده‌اند؛ پست تکراری ارسال نمی‌شود.", flush=True)
         return None
 
-    selected_candidates = fresh_news[:10]
-    now_local = datetime.now(ZoneInfo(TIMEZONE))
-    current_date = now_local.strftime("%Y-%m-%d %H:%M")
+    # اولویت با تازه‌ترین خبر است؛ توضیح بسیار کوتاه RSS برای خلاصه‌سازی کافی نیست.
+    selected = next(
+        (item for item in fresh_news if len(item.get("description", "")) >= 100),
+        None,
+    )
+    if selected is None:
+        print("[اخبار وان‌پیس] توضیحات RSS برای نوشتن خبر کامل کافی نیست؛ انتشار لغو شد.", flush=True)
+        return None
 
-    news_context = []
-    for index, item in enumerate(selected_candidates, start=1):
-        news_context.append(
-            f"خبر {index}\n"
-            f"عنوان: {item['title']}\n"
-            f"توضیحات RSS: {item['description']}\n"
-            f"زمان انتشار: {item['published']}\n"
-            f"لینک منبع: {item['link']}\n"
-        )
-
-    prompt = f"""
-امروز {current_date} به وقت تهران است.
-تو ویراستار بخش اخبار وان‌پیس یک رسانه فارسی‌زبان هستی.
-
-خبرهای زیر از RSS رسانه‌های خبری دریافت شده‌اند و همگی در بازه
-{NEWS_LOOKBACK_HOURS} ساعت اخیر منتشر شده‌اند:
-
-{chr(10).join(news_context)}
-
-وظیفه:
-- فقط یک خبر مهم و واقعاً مرتبط با مجموعه One Piece انتخاب کن.
-- از اطلاعات موجود در عنوان و توضیحات منبع فراتر نرو؛ چیزی اختراع نکن.
-- اگر توضیحات برای نوشتن یک خبر قابل اتکا کافی نیست، خبر دیگری انتخاب کن.
-- شایعه و گمانه‌زنی را خبر قطعی معرفی نکن.
-- خبرهای تکراری درباره یک موضوع را جداگانه حساب نکن.
-- هیچ اسپویل داستانی از مانگای منتشرنشده در انیمه ارائه نکن.
-- اگر هیچ مورد قابل اتکایی نیست، دقیقاً فقط بنویس: NO_VERIFIED_NEWS
-- در غیر این صورت، یک پست فارسی حدود ۴ تا ۷ جمله و ۵۰۰ تا ۸۰۰ نویسه بنویس.
-- تیتر جذاب اما غیراغراق‌آمیز باشد؛ لحن حرفه‌ای و صمیمی داشته باشد.
-- اهمیت خبر را فقط در حدی توضیح بده که از اطلاعات منبع پشتیبانی شود.
-- لینک منبع را در متن پست ننویس.
-- خروجی فقط متن نهایی پست باشد.
-""".strip()
-
-    response = requests.post(
-        GEMINI_URL,
-        headers={
-            "x-goog-api-key": GEMINI_KEY,
-            "Content-Type": "application/json",
-        },
-        json={
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": 0.35,
-                "maxOutputTokens": 1200,
-            },
-        },
-        timeout=120,
+    published = parse_feed_date(selected.get("published"))
+    published_text = (
+        published.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y-%m-%d %H:%M")
+        if published else "نامشخص"
+    )
+    source_text = (
+        f"عنوان اصلی: {selected['title']}\n"
+        f"توضیحات منتشرشده در RSS: {selected['description']}\n"
+        f"زمان انتشار: {published_text}\n"
+        f"رسانه: {selected.get('source', '')}"
     )
 
-    try:
-        data = response.json()
-    except ValueError:
-        raise Exception(
-            f"پاسخ Gemini قابل‌خواندن نیست (HTTP {response.status_code})."
+    prompt = f"""
+تو دبیر و ویراستار اخبار فارسی کانال ناکاما ایران هستی.
+فقط بر اساس اطلاعات همین منبع خبر بنویس. متن منبع:
+{source_text}
+
+قواعد قطعی:
+- فقط همین یک خبر را پوشش بده؛ خبر دیگری را ترکیب نکن.
+- هیچ واقعیت، نقل‌قول، عدد، تاریخ، واکنش یا جزئیاتی که در متن منبع نیست اضافه نکن.
+- اگر منبع برای توضیح دقیق کافی نیست، مقدار هر دو فیلد را با NO_VERIFIED_NEWS برگردان.
+- تیتر فارسی روشن، جذاب و دقیق باشد؛ اغراق و کلیک‌بیت ممنوع.
+- خلاصه فارسی روان و حرفه‌ای در ۳ تا ۵ جمله کامل بنویس؛ حدود ۲۵۰ تا ۵۰۰ نویسه.
+- خبر را به زبان خودت بازنویسی کن، ترجمه تحت‌اللفظی نکن.
+- ابهام منبع را به‌عنوان واقعیت قطعی بیان نکن.
+- خروجی فقط یک JSON معتبر با همین ساختار باشد و هیچ متن یا Markdown دیگری نداشته باشد:
+{{"title":"تیتر فارسی","summary":"خلاصه خبر در چند جمله کامل."}}
+""".strip()
+
+    def ask_gemini(instruction):
+        response = requests.post(
+            GEMINI_URL,
+            headers={
+                "x-goog-api-key": GEMINI_KEY,
+                "Content-Type": "application/json",
+            },
+            json={
+                "contents": [{"parts": [{"text": instruction}]}],
+                "generationConfig": {
+                    "temperature": 0.2,
+                    "maxOutputTokens": 900,
+                    "responseMimeType": "application/json",
+                },
+            },
+            timeout=120,
         )
+        return _extract_gemini_text(response)
 
-    if not response.ok:
-        message = data.get("error", {}).get("message", str(data))
-        raise Exception(
-            f"خطای Gemini (HTTP {response.status_code}): {message[:500]}"
-        )
+    raw = ask_gemini(prompt)
+    parsed = _parse_news_json(raw)
 
-    try:
-        news_text = (
-            data["candidates"][0]["content"]["parts"][0]["text"]
-        ).strip()
-    except (KeyError, IndexError, TypeError):
-        raise Exception("Gemini متن قابل‌استفاده‌ای برنگرداند.")
+    if parsed is None and "NO_VERIFIED_NEWS" not in raw:
+        print("[اخبار وان‌پیس] خروجی اول ناقص/نامعتبر بود؛ یک بار بازتولید می‌شود.", flush=True)
+        retry_prompt = prompt + "\n\nتوجه: خروجی قبلی معتبر نبود. JSON را کامل، با ۳ تا ۵ جمله تمام‌شده و بدون قطع‌شدن تولید کن."
+        raw = ask_gemini(retry_prompt)
+        parsed = _parse_news_json(raw)
 
-    if not news_text:
-        raise Exception("Gemini متن خبری خالی برگرداند.")
-
-    if "NO_VERIFIED_NEWS" in news_text:
-        print(
-            "[اخبار وان‌پیس] خبر قابل‌اتکایی برای انتشار انتخاب نشد.",
-            flush=True,
-        )
+    if "NO_VERIFIED_NEWS" in raw or parsed is None:
+        print("[اخبار وان‌پیس] خبر قابل‌اتکا یا خروجی استاندارد تولید نشد؛ پستی ارسال نمی‌شود.", flush=True)
         return None
 
-    # لینک‌ها فقط از RSS گرفته می‌شوند، نه از خروجی مدل.
-    sources = selected_candidates[:NEWS_MAX_SOURCES]
-    return news_text, sources
+    return parsed, selected
 
 
 def post_onepiece_news():
-    """تولید و انتشار خبر روز وان‌پیس همراه لینک منابع RSS."""
+    """انتشار یک خبر مستقل با منبع دقیق و قالب HTML امن تلگرام."""
     result = generate_onepiece_news()
     if result is None:
         return
 
-    news_text, sources = result
+    news, source = result
+    published = parse_feed_date(source.get("published"))
+    date_label = (
+        published.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y/%m/%d")
+        if published else ""
+    )
 
-    message = "📰 <b>اخبار روز وان‌پیس</b> 🏴‍☠️\n\n"
-    message += e(news_text)
-    message += "\n\n<b>منابع خبری:</b>\n"
-
-    for index, item in enumerate(sources, start=1):
-        safe_url = html.escape(item["link"], quote=True)
-        safe_title = e(item["title"][:100])
-        message += f'{index}. <a href="{safe_url}">{safe_title}</a>\n'
-
-    message += footer("#اخبار_وان_پیس #وان_پیس #انیمه")
+    safe_url = html.escape(source["link"], quote=True)
+    safe_title = e(source["title"][:150])
+    message = (
+        "📰 <b>اخبار روز وان‌پیس</b> 🏴‍☠️\n\n"
+        f"<b>{e(news['title'])}</b>\n\n"
+        f"{e(news['summary'])}\n\n"
+        + (f"🗓 تاریخ انتشار: {e(date_label)}\n" if date_label else "")
+        + f'🔗 <b>منبع:</b> <a href="{safe_url}">{safe_title}</a>'
+        + footer("#اخبار_وان_پیس #وان_پیس #انیمه")
+    )
 
     result = send_text(message)
     if not result or not result.get("ok"):
         raise Exception("ارسال پست اخبار وان‌پیس به تلگرام موفق نبود.")
 
-    # بعد از ارسال موفق، لینک‌های استفاده‌شده در تاریخچه ذخیره می‌شوند.
     history = load_news_history()
-    history.update(item["link"] for item in sources)
+    history.add(source["link"])
     save_news_history(history)
-
-    print("[اخبار وان‌پیس] پست خبری با موفقیت ارسال شد.", flush=True)
+    print("[اخبار وان‌پیس] یک پست کامل با منبع دقیق با موفقیت ارسال شد.", flush=True)
 
 
 # =====================================================================
