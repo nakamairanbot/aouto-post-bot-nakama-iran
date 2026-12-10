@@ -922,7 +922,7 @@ def main():
 
 
 # =====================================================================
-# سامانه چندمنبعی خبر + بازبینی دو ساعته + دیتابیس پایدار PostgreSQL
+# سامانه چندمنبعی خبر + انتشار مستقیم با فرمان ادمین + دیتابیس پایدار PostgreSQL
 # =====================================================================
 
 REVIEW_CHAT_ID = os.environ.get("REVIEW_CHAT_ID", "").strip()
@@ -1206,15 +1206,17 @@ def process_direct_x_link(post_url):
     if translated is None:
         db_add_seen(source["key"], item)
         return 0
-    review_text = review_message_text(source, item, translated["title"], translated["summary"])
-    sent = tg(
-        "sendMessage", chat_id=REVIEW_CHAT_ID, text=review_text,
-        parse_mode="HTML", disable_web_page_preview=False,
+    caption = f"{source['heading']}\n\n<b>{e(translated['title'])}</b>\n\n{e(translated['summary'])}"
+    followup = footer(source["hashtags"])
+    full_text = caption + "\n\n" + followup
+    sent = send_news_with_images(
+        caption, item.get("image_urls", []), full_text, followup,
+        video_url=item.get("video_url", ""),
     )
     if not sent or not sent.get("ok"):
-        raise RuntimeError("ارسال پست به گروه بازبینی ناموفق بود.")
-    db_save_pending(source, item, translated["title"], translated["summary"], sent["result"]["message_id"])
+        raise RuntimeError("ارسال خبر مستقیم به کانال ناموفق بود؛ خبر در فهرست تکراری‌ها ثبت نشد.")
     db_add_seen(source["key"], item)
+    print(f"[NEWS] پست @{account} مستقیماً در کانال منتشر شد.", flush=True)
     return 1
 
 
@@ -1250,18 +1252,18 @@ def process_source(source):
             print(f"[NEWS] محتوای قابل ترجمه نبود؛ از صف انتشار رد شد: {item['link']}", flush=True)
             db_add_seen(source["key"], item)
             continue
-        review_text = review_message_text(source, item, translated["title"], translated["summary"])
-        sent = tg(
-            "sendMessage", chat_id=REVIEW_CHAT_ID, text=review_text,
-            parse_mode="HTML", disable_web_page_preview=False,
+        caption = f"{source['heading']}\n\n<b>{e(translated['title'])}</b>\n\n{e(translated['summary'])}"
+        followup = footer(source["hashtags"])
+        full_text = caption + "\n\n" + followup
+        sent = send_news_with_images(
+            caption, item.get("image_urls", []), full_text, followup,
+            video_url=item.get("video_url", ""),
         )
         if not sent or not sent.get("ok"):
-            raise RuntimeError("ارسال خبر به گروه بازبینی ناموفق بود؛ شناسه خبر ذخیره نشد.")
-        review_id = sent["result"]["message_id"]
-        db_save_pending(source, item, translated["title"], translated["summary"], review_id)
+            raise RuntimeError("ارسال خبر مستقیم به کانال ناموفق بود؛ خبر در فهرست تکراری‌ها ثبت نشد.")
         db_add_seen(source["key"], item)
         processed_count += 1
-        print(f"[NEWS] خبر @{source['account']} به گروه بازبینی رفت؛ پیام {review_id}", flush=True)
+        print(f"[NEWS] خبر @{source['account']} مستقیماً در کانال منتشر شد.", flush=True)
     return processed_count
 
 
@@ -1294,7 +1296,7 @@ def publish_due_news():
 
 
 def handle_telegram_updates():
-    """دریافت فرمان‌های دستی و اصلاحات Reply در گروه بازبینی."""
+    """دریافت فرمان‌های دستی ادمین برای انتشار مستقیم خبر در کانال."""
     offset = int(db_get_state("telegram_update_offset", "0"))
     command_sources = {f"/{x['key']}": x for x in NEWS_SOURCES}
     while True:
@@ -1321,7 +1323,7 @@ def handle_telegram_updates():
                 text_value = (message.get("text") or "").strip()
                 reply = message.get("reply_to_message")
 
-                # فرمان‌ها در گروه بازبینی یا گفت‌وگوی خصوصی ادمین‌های مجاز پذیرفته می‌شوند.
+                # فرمان‌ها فقط در گفت‌وگوی خصوصی ادمین‌های مجاز یا چت بازبینی قدیمی پذیرفته می‌شوند.
                 if text_value.startswith("/"):
                     command = text_value.split()[0].split("@")[0].lower()
                     is_review_group = chat_id == str(REVIEW_CHAT_ID)
@@ -1335,7 +1337,7 @@ def handle_telegram_updates():
                         try:
                             count = process_source(source)
                             if count:
-                                result_text = f"✅ بررسی تمام شد. {count} پست جدید پردازش شد و موارد قابل انتشار به گروه بازبینی رفتند."
+                                result_text = f"✅ بررسی تمام شد؛ {count} خبر جدید مستقیماً در کانال منتشر شد."
                             else:
                                 result_text = "ℹ️ بررسی تمام شد؛ پست جدیدی برای پردازش پیدا نشد."
                             tg("sendMessage", chat_id=chat_id, text=result_text)
@@ -1345,7 +1347,7 @@ def handle_telegram_updates():
                         continue
 
                 # لینک مستقیم X در گفت‌وگوی خصوصی ادمین یا گروه بازبینی:
-                # فقط همان پست بررسی می‌شود و هیچ‌یک از فیدهای حساب‌ها اسکن نمی‌شوند.
+                # فقط همان پست بررسی و مستقیماً در کانال منتشر می‌شود.
                 direct_link = re.search(
                     r"https?://(?:www\.)?(?:x\.com|twitter\.com)/[A-Za-z0-9_]+/status/\d+",
                     text_value,
@@ -1361,7 +1363,7 @@ def handle_telegram_updates():
                     try:
                         count = process_direct_x_link(direct_link.group(0))
                         result_text = (
-                            "✅ پست به گروه بازبینی ارسال شد؛ پس از دو ساعت منتشر می‌شود مگر اینکه اصلاحش کنی."
+                            "✅ پست مستقیماً در کانال منتشر شد."
                             if count else "ℹ️ پست جدیدی برای صف بازبینی ثبت نشد؛ ممکن است قبلاً بررسی شده یا محتوای قابل ترجمه نداشته باشد."
                         )
                         tg("sendMessage", chat_id=chat_id, text=result_text)
@@ -1370,11 +1372,6 @@ def handle_telegram_updates():
                         tg("sendMessage", chat_id=chat_id, text="❌ بررسی لینک ناموفق بود. لینک X را بررسی کن و لاگ Render را ببین.")
                     continue
 
-                # اصلاح متن خبر با Reply به پیام اصلی ربات در گروه بازبینی
-                corrected = message.get("text") or message.get("caption")
-                if chat_id == str(REVIEW_CHAT_ID) and reply and corrected:
-                    if db_update_pending_text(reply.get("message_id"), corrected):
-                        tg("sendMessage", chat_id=REVIEW_CHAT_ID, text="✅ اصلاح ثبت شد. نسخه اصلاح‌شده پس از پایان مهلت منتشر می‌شود.", reply_to_message_id=message["message_id"])
             time.sleep(1)
         except Exception as ex:
             print(f"[UPDATE POLL] {ex}", flush=True)
@@ -1385,8 +1382,6 @@ def handle_telegram_updates():
 def main():
     if not TOKEN:
         raise RuntimeError("BOT_TOKEN در Environment Variables تنظیم نشده است.")
-    if not REVIEW_CHAT_ID:
-        raise RuntimeError("REVIEW_CHAT_ID گروه خصوصی بازبینی در Render تنظیم نشده است.")
     if not GEMINI_KEY:
         raise RuntimeError("GEMINI_KEY در Environment Variables تنظیم نشده است.")
 
@@ -1403,8 +1398,7 @@ def main():
 
     while True:
         try:
-            # بررسی منابع فقط با فرمان تلگرام انجام می‌شود؛ انتشار خبرهای سررسیدشده همچنان خودکار است.
-            publish_due_news()
+            # خبرهای جدید فقط با فرمان دستی و همان لحظه منتشر می‌شوند؛ صف قدیمی دو ساعته اجرا نمی‌شود.
             # حفظ زمان‌بندی‌های قبلی محتوای ثابت
             now = datetime.now(ZoneInfo(TIMEZONE))
             today = now.strftime("%Y-%m-%d")
