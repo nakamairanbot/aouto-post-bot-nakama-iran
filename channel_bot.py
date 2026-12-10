@@ -51,7 +51,7 @@ TEST = False
 
 # برای تست اولیه یک بار روی Render، پس از تست موفق خالی‌اش کنید.
 # گزینه‌ها: "onepiece", "onepiece_news", "anime", "movies", "quiz", "poll" یا ""
-TEST_ON_START = "onepiece_news"
+TEST_ON_START = ""
 
 # اخبار روز وان‌پیس
 ONEPIECE_NEWS_ENABLED = True
