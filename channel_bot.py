@@ -1223,7 +1223,7 @@ def handle_telegram_updates():
                             show_ai_choice(chat_id, source, msg)
                     elif data_value.startswith("ai:"):
                         parts = data_value.split(":", 2)
-                        if len(parts) == 3 and parts[1] in ("gemini", "sambanova"):
+                        if len(parts) == 3 and parts[1] in ("gemini", "sambanova", "cloudflare"):
                             provider, key = parts[1], parts[2]
                             source = next((x for x in NEWS_SOURCES if x["key"] == key), None)
                             tg("answerCallbackQuery", callback_query_id=callback_query["id"], text=f"در حال اجرا با {provider}...")
