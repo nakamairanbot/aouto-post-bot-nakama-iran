@@ -3,7 +3,7 @@
 ربات پست خودکار کانال ناکاما ایران
 
 پست‌های زمان‌بندی‌شده:
-  - خبر روز وان‌پیس (RSS + Gemini، بدون Google Search Grounding)
+  - خبر روز وان‌پیس (X/Twitter + Gemini، بدون Google Search Grounding)
   - وان‌پیس تایم
   - جهان انیمه
   - دنیای فیلم و سریال
@@ -46,7 +46,7 @@ TEST = False
 
 # برای تست اولیه یک بار روی Render، پس از تست موفق خالی‌اش کنید.
 # گزینه‌ها: "onepiece", "onepiece_news", "anime", "movies", "quiz", "poll" یا ""
-TEST_ON_START = "onepiece_news"
+TEST_ON_START = ""
 
 # اخبار روز وان‌پیس
 ONEPIECE_NEWS_ENABLED = True
@@ -55,10 +55,11 @@ ONEPIECE_NEWS_TIME = "10:30"
 NEWS_LOOKBACK_HOURS = 72
 NEWS_MAX_SOURCES = 1
 
-# RSSهای عمومی رسانه‌ها؛ هیچ Google Search Grounding استفاده نمی‌شود.
+# فعلاً فقط همین حساب X منبع خبر است.
+# RSSHub پست‌های عمومی X را به RSS تبدیل می‌کند؛ سایت‌های خبری غیرفعال‌اند.
+X_ACCOUNT = "0nePieceNews_"  # حرف اول نام کاربری عدد صفر است.
 NEWS_FEEDS = [
-    "https://www.animenewsnetwork.com/all/rss.xml",
-    "https://comicbook.com/rss",
+    f"https://rsshub.app/twitter/user/{X_ACCOUNT}/exclude_replies",
 ]
 
 # جلوگیری از انتشار دوباره همان خبر در اجراهای بعدی
@@ -140,6 +141,37 @@ def send_photo(url, caption=""):
         caption=caption[:1024],
         parse_mode="HTML",
     )
+
+
+def send_news_with_images(caption, image_urls, fallback_text, followup_text):
+    """URL عکس را به Telegram می‌دهد؛ Render بایت‌های عکس را دانلود نمی‌کند."""
+    image_urls = list(dict.fromkeys(image_urls or []))[:10]
+    if not image_urls:
+        return send_text(fallback_text)
+
+    # محدودیت کپشن عکس تلگرام ۱۰۲۴ نویسه است؛ منبع و فوتر در پیام متنی جدا می‌آیند.
+    if len(image_urls) == 1:
+        result = send_photo(image_urls[0], caption)
+    else:
+        media = []
+        for index, image_url in enumerate(image_urls):
+            item = {"type": "photo", "media": image_url}
+            if index == 0:
+                item["caption"] = caption[:1024]
+                item["parse_mode"] = "HTML"
+            media.append(item)
+        result = tg("sendMediaGroup", chat_id=CHANNEL, media=media)
+
+    if result and result.get("ok"):
+        followup_result = send_text(followup_text)
+        if followup_result and followup_result.get("ok"):
+            return result
+        print("[هشدار] عکس ارسال شد اما پیام منبع/پاورقی ارسال نشد.", flush=True)
+        # چون خود خبر منتشر شده، آن را موفق محسوب می‌کنیم تا در اجرای بعدی تکرار نشود.
+        return result
+
+    print("[هشدار] ارسال عکس ناموفق بود؛ خبر کامل به‌صورت متنی ارسال می‌شود.", flush=True)
+    return send_text(fallback_text)
 
 
 def footer(tag):
@@ -305,8 +337,8 @@ def post_poll():
 
 
 # =====================================================================
-# اخبار روز وان‌پیس: RSS -> Gemini -> Telegram
-# بدون Google Search Grounding
+# اخبار روز وان‌پیس: X -> RSSHub -> Gemini -> Telegram
+# تصاویر با URL مستقیماً به Telegram سپرده می‌شوند؛ Render فایل تصویر را دانلود نمی‌کند.
 # =====================================================================
 
 def clean_html(value):
@@ -349,22 +381,52 @@ def get_xml_text(element, names):
     return ""
 
 
+def extract_tweet_images(item, description):
+    """آدرس عکس‌های خود پست را استخراج می‌کند؛ فایل عکس روی Render دانلود نمی‌شود."""
+    candidates = []
+
+    # تگ‌های استاندارد رسانه در RSS
+    for element in item.iter():
+        tag = element.tag.lower() if isinstance(element.tag, str) else ""
+        if tag.endswith("}content") or tag.endswith("}enclosure") or tag.endswith("}thumbnail"):
+            media_url = element.attrib.get("url") or element.attrib.get("href")
+            if media_url:
+                candidates.append(media_url)
+
+    # RSSHub معمولاً عکس‌های توییت را داخل HTML توضیحات قرار می‌دهد.
+    for match in re.findall(r'''<img\b[^>]*?src=["']([^"']+)["']''', description or "", flags=re.IGNORECASE):
+        candidates.append(html.unescape(match))
+
+    # فقط عکس‌های رسانه‌ای X؛ آواتار و تصویرهای تزئینی حذف می‌شوند.
+    result = []
+    seen = set()
+    for url in candidates:
+        url = url.strip()
+        if not url.startswith("https://"):
+            continue
+        if "pbs.twimg.com/media/" not in url and "video.twimg.com/" not in url:
+            continue
+        # برای عکس‌های X نسخه اصلی/بزرگ را درخواست می‌کنیم.
+        url = re.sub(r"([?&])name=(?:small|medium|thumb)", r"\1name=large", url)
+        if url not in seen:
+            seen.add(url)
+            result.append(url)
+    return result[:10]
+
+
 def fetch_news_from_feed(feed_url):
-    """دریافت و فیلتر خبرهای جدید از یک RSS/Atom feed."""
+    """دریافت پست‌های حساب X از RSSHub؛ فایل رسانه روی سرور Render دانلود نمی‌شود."""
     try:
         response = requests.get(
             feed_url,
             headers={"User-Agent": "NakamaIranNewsBot/1.0"},
-            timeout=25,
+            timeout=30,
         )
         response.raise_for_status()
         root = ET.fromstring(response.content)
 
-        # RSS
         items = root.findall(".//item")
         atom = False
-
-        # Atom
         if not items:
             items = root.findall(".//{http://www.w3.org/2005/Atom}entry")
             atom = True
@@ -375,49 +437,28 @@ def fetch_news_from_feed(feed_url):
 
         for item in items:
             if atom:
-                title = get_xml_text(
-                    item, ["{http://www.w3.org/2005/Atom}title"]
-                )
-                description = get_xml_text(
-                    item,
-                    [
-                        "{http://www.w3.org/2005/Atom}summary",
-                        "{http://www.w3.org/2005/Atom}content",
-                    ],
-                )
-                date_text = get_xml_text(
-                    item,
-                    [
-                        "{http://www.w3.org/2005/Atom}published",
-                        "{http://www.w3.org/2005/Atom}updated",
-                    ],
-                )
+                title = get_xml_text(item, ["{http://www.w3.org/2005/Atom}title"])
+                description = get_xml_text(item, [
+                    "{http://www.w3.org/2005/Atom}content",
+                    "{http://www.w3.org/2005/Atom}summary",
+                ])
+                date_text = get_xml_text(item, [
+                    "{http://www.w3.org/2005/Atom}published",
+                    "{http://www.w3.org/2005/Atom}updated",
+                ])
                 link = ""
-                for link_element in item.findall(
-                    "{http://www.w3.org/2005/Atom}link"
-                ):
-                    rel = link_element.attrib.get("rel", "alternate")
-                    href = link_element.attrib.get("href", "")
-                    if rel == "alternate" and href:
-                        link = href
-                        break
-                if not link:
-                    for link_element in item.findall(
-                        "{http://www.w3.org/2005/Atom}link"
-                    ):
-                        if link_element.attrib.get("href"):
-                            link = link_element.attrib["href"]
+                for link_element in item.findall("{http://www.w3.org/2005/Atom}link"):
+                    if link_element.attrib.get("href"):
+                        link = link_element.attrib["href"]
+                        if link_element.attrib.get("rel", "alternate") == "alternate":
                             break
             else:
                 title = get_xml_text(item, ["title"])
-                description = get_xml_text(
-                    item,
-                    [
-                        "description",
-                        "{http://purl.org/rss/1.0/modules/content/}encoded",
-                    ],
-                )
-                date_text = get_xml_text(item, ["pubDate"])
+                description = get_xml_text(item, [
+                    "description",
+                    "{http://purl.org/rss/1.0/modules/content/}encoded",
+                ])
+                date_text = get_xml_text(item, ["pubDate", "{http://purl.org/dc/elements/1.1/}date"])
                 link = get_xml_text(item, ["link"])
 
             published = parse_feed_date(date_text)
@@ -428,42 +469,35 @@ def fetch_news_from_feed(feed_url):
 
             title_clean = clean_html(title)
             description_clean = clean_html(description)
-            combined = (title_clean + " " + description_clean).lower()
-
-            # فیلتر اولیه موضوع؛ Gemini هم دوباره ارتباط و اعتبار را ارزیابی می‌کند.
-            keywords = (
-                "one piece",
-                "one-piece",
-                "onepiece",
-                "eiichiro oda",
-                "monkey d. luffy",
-                "roronoa zoro",
-                "straw hat",
-            )
-            if not any(keyword in combined for keyword in keywords):
+            # در بعضی خروجی‌های RSSHub متن توییت فقط در title قرار می‌گیرد.
+            if len(description_clean) < len(title_clean):
+                description_clean = title_clean
+            # پست‌های این حساب از قبل موضوعی‌اند؛ متن کوتاه هم برای Gemini فرستاده می‌شود.
+            if len(description_clean.strip()) < 25:
                 continue
 
             results.append({
-                "title": title_clean[:300],
-                "description": description_clean[:1500],
+                "title": title_clean[:500],
+                "description": description_clean[:3000],
                 "link": link.strip(),
                 "published": published.isoformat(),
-                "source": feed_url,
+                "source": "X @" + X_ACCOUNT,
+                "image_urls": extract_tweet_images(item, description),
             })
 
         print(
-            f"[RSS] {feed_url} -> {len(results)} خبر مرتبط در بازه زمانی",
+            f"[X/RSS] @{X_ACCOUNT} -> {len(results)} پست تازه؛ "
+            f"{sum(len(x.get('image_urls', [])) for x in results)} تصویر شناسایی شد.",
             flush=True,
         )
         return results
 
     except Exception as ex:
-        print(f"[خطای RSS] {feed_url}: {ex}", flush=True)
+        print(f"[خطای X/RSSHub] دریافت پست‌های @{X_ACCOUNT} ناموفق بود: {ex}", flush=True)
         return []
 
-
 def collect_onepiece_news():
-    """خبرها را از همه منابع می‌گیرد، تکراری‌ها را حذف و مرتب می‌کند."""
+    """پست‌های حساب X را می‌گیرد، تکراری‌ها را حذف و مرتب می‌کند."""
     all_news = []
     seen = set()
 
@@ -475,7 +509,7 @@ def collect_onepiece_news():
                 all_news.append(item)
 
     all_news.sort(key=lambda item: item["published"], reverse=True)
-    print(f"[RSS] مجموع خبرهای مرتبط: {len(all_news)}", flush=True)
+    print(f"[X/RSS] مجموع پست‌های مرتبط: {len(all_news)}", flush=True)
     return all_news[:15]
 
 
@@ -556,22 +590,22 @@ def generate_onepiece_news():
 
     all_news = collect_onepiece_news()
     if not all_news:
-        print("[اخبار وان‌پیس] خبر جدیدی از RSS پیدا نشد؛ پستی ارسال نمی‌شود.", flush=True)
+        print("[اخبار وان‌پیس] پست تازه‌ای از حساب X پیدا نشد؛ پستی ارسال نمی‌شود.", flush=True)
         return None
 
     history = load_news_history()
     fresh_news = [item for item in all_news if item["link"] not in history]
     if not fresh_news:
-        print("[اخبار وان‌پیس] خبرهای RSS قبلاً منتشر شده‌اند؛ پست تکراری ارسال نمی‌شود.", flush=True)
+        print("[اخبار وان‌پیس] پست‌های X قبلاً منتشر شده‌اند؛ پست تکراری ارسال نمی‌شود.", flush=True)
         return None
 
-    # اولویت با تازه‌ترین خبر است؛ توضیح بسیار کوتاه RSS برای خلاصه‌سازی کافی نیست.
+    # اولویت با تازه‌ترین پست است؛ برای جلوگیری از خبرسازی، پست‌های خیلی کوتاه رد می‌شوند.
     selected = next(
-        (item for item in fresh_news if len(item.get("description", "")) >= 100),
+        (item for item in fresh_news if len(item.get("description", "")) >= 80),
         None,
     )
     if selected is None:
-        print("[اخبار وان‌پیس] توضیحات RSS برای نوشتن خبر کامل کافی نیست؛ انتشار لغو شد.", flush=True)
+        print("[اخبار وان‌پیس] متن پست‌های X برای نوشتن خبر کامل کافی نیست؛ انتشار لغو شد.", flush=True)
         return None
 
     published = parse_feed_date(selected.get("published"))
@@ -581,9 +615,9 @@ def generate_onepiece_news():
     )
     source_text = (
         f"عنوان اصلی: {selected['title']}\n"
-        f"توضیحات منتشرشده در RSS: {selected['description']}\n"
+        f"متن پست در X: {selected['description']}\n"
         f"زمان انتشار: {published_text}\n"
-        f"رسانه: {selected.get('source', '')}"
+        f"حساب منبع: {selected.get('source', '')}"
     )
 
     prompt = f"""
@@ -653,16 +687,21 @@ def post_onepiece_news():
 
     safe_url = html.escape(source["link"], quote=True)
     safe_title = e(source["title"][:150])
-    message = (
+    caption = (
         "📰 <b>اخبار روز وان‌پیس</b> 🏴‍☠️\n\n"
         f"<b>{e(news['title'])}</b>\n\n"
-        f"{e(news['summary'])}\n\n"
-        + (f"🗓 تاریخ انتشار: {e(date_label)}\n" if date_label else "")
+        f"{e(news['summary'])}"
+    )
+    followup = (
+        (f"🗓 تاریخ انتشار: {e(date_label)}\n" if date_label else "")
         + f'🔗 <b>منبع:</b> <a href="{safe_url}">{safe_title}</a>'
         + footer("#اخبار_وان_پیس #وان_پیس #انیمه")
     )
+    message = caption + "\n\n" + followup
 
-    result = send_text(message)
+    result = send_news_with_images(
+        caption, source.get("image_urls", []), message, followup
+    )
     if not result or not result.get("ok"):
         raise Exception("ارسال پست اخبار وان‌پیس به تلگرام موفق نبود.")
 
