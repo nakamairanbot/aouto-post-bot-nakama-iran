@@ -954,8 +954,9 @@ def translate_source_item(source, item, provider="gemini"):
 3) در summary اصل خبر را روشن توضیح بده. اگر منبع اطلاعات کافی دارد، حداقل دو جمله کامل و مرتبط بنویس؛ صرفاً تیتر را تکرار نکن و خبر را به یک عبارت مبهم تقلیل نده.
 4) نام رسمی انیمه‌ها، فیلم‌ها، سریال‌ها، اشخاص، شخصیت‌ها، استودیوها و آثار را تا حد امکان با املای اصلی حفظ کن. اعداد، تاریخ‌ها و جزئیات مهم را دقیق نگه دار.
 5) هیچ رویداد، تاریخ، نقل‌قول، دلیل، واکنش، اسم یا جزئیاتی را که در منبع یا داده‌های صریح آن وجود ندارد اختراع نکن. اگر منبع کوتاه است، فقط همان اطلاعات قطعی را با نثر روان بیان کن؛ برای رسیدن به دو جمله اطلاعات جعلی نساز.
-6) از تکرار عنوان در summary، مقدمه‌های کلیشه‌ای، نظر شخصی، هشتگ، منبع‌نویسی و عبارت‌هایی مثل «طبق گزارش‌ها» مگر آنکه در متن منبع آمده باشد، خودداری کن.
-7) اگر پست صرفاً تبلیغ، لینک بدون توضیح، متن نامفهوم یا فاقد خبر قابل‌تأیید است، دقیقاً NO_VERIFIED_NEWS برگردان.
+6) برای خوانایی و جذابیت، فقط ۱ تا ۳ ایموجی کاملاً مرتبط و متناسب با موضوع خبر در summary استفاده کن؛ ایموجی‌ها را طبیعی و در ابتدای جمله/بخش مناسب قرار بده، نه پشت سر هم و نه تزئینی. از ایموجی نامرتبط یا اغراق‌آمیز استفاده نکن.
+7) از تکرار عنوان در summary، مقدمه‌های کلیشه‌ای، نظر شخصی، هشتگ، منبع‌نویسی و عبارت‌هایی مثل «طبق گزارش‌ها» مگر آنکه در متن منبع آمده باشد، خودداری کن.
+8) اگر پست صرفاً تبلیغ، لینک بدون توضیح، متن نامفهوم یا فاقد خبر قابل‌تأیید است، دقیقاً NO_VERIFIED_NEWS برگردان.
 
 خروجی فقط یک JSON معتبر و بدون Markdown باشد:
 {{"title":"تیتر فارسی دقیق و جذاب","summary":"متن خبری روان و وفادار به منبع"}}
@@ -986,8 +987,8 @@ def review_message_text(source, item, title, body):
     published = parse_feed_date(item.get("published"))
     date_text = published.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y/%m/%d %H:%M") if published else "نامشخص"
     return (
-        f"📝 <b>بازبینی خبر | {e(source['name'])}</b>\n\n"
-        f"<b>{e(title)}</b>\n\n{e(body)}\n\n"
+        f"📝 <b>بازبینی خبر | {e(source['name'])}</b>\n━━━━━━━━━━━━━━\n\n"
+        f"✨ <b>{e(title)}</b>\n\n{e(body)}\n\n━━━━━━━━━━━━━━\n"
         f"🕒 زمان پست اصلی: {e(date_text)}\n"
         f"🔗 <a href=\"{link}\">مشاهده پست اصلی (@{e(source['account'])})</a>\n\n"
         "✏️ برای اصلاح، دکمه «اصلاح متن» را بزنید و متن کامل جایگزین را ارسال کنید.\n"
@@ -1098,7 +1099,7 @@ def channels_status_text():
     return "\n\n".join(lines)
 
 
-def process_source(source, provider="gemini"):
+def process_source(source, provider="gemini", review_chat_id=None):
     """یک خبر را رزرو می‌کند، با موتور انتخابی آماده بازبینی می‌سازد و از پردازش موازی تکراری جلوگیری می‌کند."""
     print(f"[NEWS] بررسی دستی @{source['account']} با {provider}", flush=True)
     candidates, total, today_tehran = get_today_unseen_items(source)
@@ -1107,7 +1108,8 @@ def process_source(source, provider="gemini"):
         f"{len(candidates)} پست جدیدِ بدون سابقه (از {total} پست فید). سقف این اجرا: 1.",
         flush=True,
     )
-    review_chat = REVIEW_CHAT_ID or (next(iter(ADMIN_USER_IDS), ""))
+    # بازبینی را به همان ادمینی بفرست که عملیات را آغاز کرده است؛ در غیر این صورت ادمین دوم دکمه‌ها را نمی‌بیند.
+    review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
     if not review_chat:
         raise RuntimeError("برای دریافت پست‌های بازبینی، REVIEW_CHAT_ID یا ADMIN_USER_IDS باید تنظیم باشد.")
     if not candidates:
@@ -1207,7 +1209,7 @@ def publish_pending_news(row_id, callback_query=None, corrected_body=None):
         db_set_pending_status(row_id, "error")
         return False
     db_set_pending_status(row_id, "publishing")
-    caption = f"{source['heading']}\n\n<b>{e(title)}</b>\n\n{e(body)}"
+    caption = f"{source['heading']}\n━━━━━━━━━━━━━━\n\n✨ <b>{e(title)}</b>\n\n{e(body)}\n\n━━━━━━━━━━━━━━"
     followup = footer(source["hashtags"])
     result = send_news_with_images(
         caption, image_urls or [], caption + "\n\n" + followup, followup,
@@ -1337,7 +1339,7 @@ def handle_telegram_updates():
                             if source:
                                 tg("sendMessage", chat_id=chat_id, text=f"🔎 بررسی {source['name']} با {provider} شروع شد...", reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
                                 try:
-                                    count = process_source(source, provider=provider)
+                                    count = process_source(source, provider=provider, review_chat_id=chat_id)
                                     result_text = "📝 یک پست برای بازبینی آماده شد." if count else "ℹ️ پست واجد شرایطی پیدا نشد یا پردازش هوش مصنوعی متوقف شد."
                                     tg("sendMessage", chat_id=chat_id, text=result_text, reply_markup=home_keyboard())
                                 except Exception as ex:
@@ -1398,7 +1400,7 @@ def handle_telegram_updates():
                         source = command_sources[command]
                         tg("sendMessage", chat_id=chat_id, text=f"🔎 بررسی {source['name']} شروع شد...")
                         try:
-                            count = process_source(source)
+                            count = process_source(source, review_chat_id=chat_id)
                             tg("sendMessage", chat_id=chat_id, text="📝 پست برای بازبینی آماده شد." if count else "ℹ️ پست واجد شرایطی پیدا نشد.", reply_markup=home_keyboard())
                         except Exception as ex:
                             print(f"[COMMAND ERROR] {command}: {ex}", flush=True)
