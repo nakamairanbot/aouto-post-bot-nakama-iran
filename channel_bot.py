@@ -693,6 +693,7 @@ def generate_onepiece_news():
         return _extract_gemini_text(response)
 
     raw = ask_gemini(prompt)
+    print("[Gemini RAW]", repr(raw), flush=True)
     parsed = _parse_news_json(raw)
 
     if "NO_VERIFIED_NEWS" in raw or parsed is None:
