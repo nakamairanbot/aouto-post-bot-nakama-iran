@@ -232,16 +232,20 @@ def extract_tweet_images(item, description):
     for match in re.findall(r'''<img\b[^>]*?src=["']([^"']+)["']''', description or "", flags=re.IGNORECASE):
         candidates.append(html.unescape(match))
 
-    # فقط عکس‌های رسانه‌ای X؛ آواتار و تصویرهای تزئینی حذف می‌شوند.
+    # رسانه‌های پست؛ آواتارها و آیکون‌های رایج حذف می‌شوند.
     result = []
     seen = set()
     for url in candidates:
-        url = url.strip()
+        url = html.unescape(url).strip()
         if not url.startswith("https://"):
             continue
-        if "pbs.twimg.com/media/" not in url:
+        low = url.lower()
+        if any(token in low for token in ("profile", "avatar", "emoji", "favicon", "logo")):
             continue
-        # برای عکس‌های X نسخه اصلی/بزرگ را درخواست می‌کنیم.
+        if not ("pbs.twimg.com/media/" in low or "instagram" in low or "cdninstagram" in low
+                or re.search(r"\.(?:jpg|jpeg|png|webp)(?:\?|$)", low)):
+            continue
+        # برای عکس‌های X نسخه بزرگ‌تر را درخواست می‌کنیم.
         url = re.sub(r"([?&])name=(?:small|medium|thumb)", r"\1name=large", url)
         if url not in seen:
             seen.add(url)
@@ -256,7 +260,7 @@ def extract_tweet_video(item, description):
 
     # ویدیوهای توییتر معمولاً از دامنه video.twimg.com ارائه می‌شوند.
     candidates.extend(re.findall(
-        r"https://video\.twimg\.com/[^\s\"'<>]+?\.mp4(?:\?[^\s\"'<>]*)?",
+        r"https://[^\s\"'<>]+?\.mp4(?:\?[^\s\"'<>]*)?",
         decoded,
         flags=re.IGNORECASE,
     ))
@@ -270,12 +274,12 @@ def extract_tweet_video(item, description):
     for element in item.iter():
         media_url = element.attrib.get("url") or element.attrib.get("href")
         media_type = element.attrib.get("type", "").lower()
-        if media_url and ("video" in media_type or "video.twimg.com/" in media_url):
+        if media_url and ("video" in media_type or ".mp4" in media_url.lower()):
             candidates.append(media_url)
 
     for url in candidates:
         url = html.unescape(url).strip()
-        if url.startswith("https://video.twimg.com/") and ".mp4" in url.lower():
+        if url.startswith("https://") and ".mp4" in url.lower():
             return url
     return ""
 
@@ -943,7 +947,7 @@ def translate_source_item(source, item, provider="gemini"):
     prompt = f"""
 تو دبیر و مترجم خبری حرفه‌ای کانال تلگرامی «ناکاما ایران» هستی. خروجی باید آماده انتشار، دقیق، روان و بدون حاشیه باشد.
 دسته خبر: {source['name']}
-حساب منبع: @{source['account']}
+حساب/بستر منبع: {source['account']}
 عنوان اصلی پست: {item['title']}
 متن اصلی پست: {item['description']}
 زمان انتشار: {published_local}
@@ -990,56 +994,111 @@ def review_message_text(source, item, title, body):
         f"📝 <b>بازبینی خبر | {e(source['name'])}</b>\n━━━━━━━━━━━━━━\n\n"
         f"✨ <b>{e(title)}</b>\n\n{e(body)}\n\n━━━━━━━━━━━━━━\n"
         f"🕒 زمان پست اصلی: {e(date_text)}\n"
-        f"🔗 <a href=\"{link}\">مشاهده پست اصلی (@{e(source['account'])})</a>\n\n"
+        f"🔗 <a href=\"{link}\">مشاهده پست اصلی</a>\n\n"
         "✏️ برای اصلاح، دکمه «اصلاح متن» را بزنید و متن کامل جایگزین را ارسال کنید.\n"
         "✅ با تأیید، خبر فوراً منتشر می‌شود؛ بدون تأیید شما منتشر نخواهد شد."
     )
 
 
-def process_direct_x_link(post_url):
-    """یک پست مشخص X را از روی لینک می‌خواند؛ هیچ تایم‌لاین/کانالی بررسی نمی‌شود."""
-    global X_ACCOUNT, X_FEED_PATH
-    match = re.search(
-        r"(?:https?://)?(?:www\.)?(?:x\.com|twitter\.com)/([A-Za-z0-9_]+)/status/(\d+)",
-        post_url.strip(), re.IGNORECASE,
+def fetch_instagram_post_metadata(post_url):
+    """تلاش برای دریافت متن و رسانه یک پست عمومی اینستاگرام از متادیتای صفحه."""
+    response = requests.get(
+        post_url,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+                 "Accept-Language": "en-US,en;q=0.9"},
+        timeout=30,
     )
-    if not match:
-        raise ValueError("لینک معتبر X نیست. لینک باید شبیه https://x.com/username/status/123 باشد.")
-
-    account, status_id = match.group(1), match.group(2)
-    source = {
-        "key": f"direct_{account.lower()}",
-        "name": f"پست مستقیم از @{account}",
-        "account": account,
-        "hashtags": "#اخبار #انیمه #فیلم_و_سریال",
-        "heading": "📰 خبر از لینک ارسالی",
+    response.raise_for_status()
+    metadata = {}
+    for tag in re.findall(r"<meta\b[^>]*>", response.text, flags=re.I):
+        attrs = {k.lower(): html.unescape(v) for k, v in re.findall(r'([\w:-]+)=["\'](.*?)["\']', tag)}
+        key = attrs.get("property") or attrs.get("name")
+        if key:
+            metadata[key.lower()] = attrs.get("content", "")
+    title = metadata.get("og:title", "Instagram post")
+    description = metadata.get("og:description") or metadata.get("description") or title
+    image_url = metadata.get("og:image", "")
+    video_url = metadata.get("og:video") or metadata.get("og:video:secure_url") or ""
+    if len(clean_html(description)) < 20 and not image_url and not video_url:
+        raise RuntimeError("اینستاگرام اطلاعات عمومی پست را برنگرداند؛ احتمالاً ورود به حساب یا دسترسی خاص لازم است.")
+    return {
+        "title": clean_html(title)[:500] or "Instagram post",
+        "description": clean_html(description)[:3000] or clean_html(title)[:3000],
+        "link": post_url,
+        "published": datetime.now(timezone.utc).isoformat(),
+        "source": "Instagram",
+        "image_urls": [image_url] if image_url.startswith("https://") else [],
+        "video_url": video_url if video_url.startswith("https://") else "",
     }
-    X_ACCOUNT = account
-    X_FEED_PATH = f"/twitter/tweet/{account}/status/{status_id}"
-    items = None
-    last_error = None
-    for instance in RSSHUB_INSTANCES:
-        try:
-            items = fetch_news_from_feed(instance.rstrip("/") + X_FEED_PATH)
-            if items:
-                break
-        except Exception as ex:
-            last_error = ex
-    if not items:
-        raise RuntimeError(f"دریافت پست از روی لینک ناموفق بود. {last_error or ''}")
 
-    # فقط همان پست با شناسه لینک پذیرفته می‌شود؛ هیچ حسابی اسکن نمی‌شود.
-    item = next((x for x in items if status_id in x.get("link", "")), items[0])
-    item["link"] = f"https://x.com/{account}/status/{status_id}"
-    review_chat = REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), "")
+
+def parse_supported_post_url(post_url):
+    """تشخیص لینک عمومی پست از X، Instagram یا Telegram و ساخت مسیر RSSHub."""
+    value = post_url.strip().rstrip("/ ")
+    m = re.search(r"https?://(?:www\.)?(?:x\.com|twitter\.com)/([A-Za-z0-9_]+)/status/(\d+)", value, re.I)
+    if m:
+        account, post_id = m.group(1), m.group(2)
+        return {"platform": "x", "account": account, "post_id": post_id,
+                "canonical": f"https://x.com/{account}/status/{post_id}",
+                "feed_path": f"/twitter/tweet/{account}/status/{post_id}",
+                "name": f"پست X از @{account}"}
+    m = re.search(r"https?://(?:www\.)?instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)", value, re.I)
+    if m:
+        shortcode = m.group(1)
+        post_kind = re.search(r"instagram\.com/(p|reel|tv)/", value, re.I).group(1).lower()
+        return {"platform": "instagram", "account": "Instagram", "post_id": shortcode,
+                "canonical": f"https://www.instagram.com/{post_kind}/{shortcode}/",
+                "feed_path": "",
+                "name": "پست منتخب اینستاگرام"}
+    m = re.search(r"https?://(?:www\.)?(?:t\.me|telegram\.me)/(?:s/)?([A-Za-z0-9_]+)/?(\d+)?", value, re.I)
+    if m:
+        channel, post_id = m.group(1), m.group(2) or ""
+        if channel.lower() in ("share", "joinchat", "addstickers") or not post_id:
+            raise ValueError("لینک تلگرام باید لینک یک پست عمومی باشد؛ مثل https://t.me/channelname/123")
+        return {"platform": "telegram", "account": channel, "post_id": post_id,
+                "canonical": f"https://t.me/{channel}/{post_id}",
+                "feed_path": f"/telegram/channel/{channel}",
+                "name": f"پست تلگرام از @{channel}"}
+    raise ValueError("لینک پشتیبانی نمی‌شود. لینک یک پست عمومی از X، Instagram یا Telegram بفرست.")
+
+
+def process_direct_post(post_url, provider="gemini", review_chat_id=None):
+    """یک پست مشخص از لینک ارسالی را دریافت و برای بازبینی آماده می‌کند."""
+    info = parse_supported_post_url(post_url)
+    source = {
+        "key": f"direct_{info['platform']}_{info['account'].lower()}",
+        "name": info["name"], "account": info["account"],
+        "hashtags": "#اخبار #انیمه #فیلم_و_سریال",
+        "heading": "📰 خبر از لینک منتخب",
+    }
+    if info["platform"] == "instagram":
+        item = fetch_instagram_post_metadata(info["canonical"])
+    else:
+        items = None
+        last_error = None
+        for instance in RSSHUB_INSTANCES:
+            try:
+                items = fetch_news_from_feed(instance.rstrip("/") + info["feed_path"])
+                if items:
+                    break
+            except Exception as ex:
+                last_error = ex
+        if not items:
+            raise RuntimeError(f"دریافت پست از لینک ناموفق بود؛ ممکن است پست خصوصی/حذف‌شده باشد یا RSSHub آن را پشتیبانی نکند. {last_error or ''}")
+        item = next((x for x in items if info["post_id"] in x.get("link", "")), None)
+        if item is None:
+            raise RuntimeError("پست موردنظر در خروجی منبع پیدا نشد؛ لینک یا دسترسی عمومی آن را بررسی کن.")
+    item["link"] = info["canonical"]
+    item["title"] = item.get("title") or info["name"]
+    review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
     if not review_chat:
         raise RuntimeError("برای بازبینی خبر مستقیم، REVIEW_CHAT_ID یا ADMIN_USER_IDS تنظیم نشده است.")
     row_id = db_claim_news(source, item, review_chat)
     if row_id is None:
-        print(f"[NEWS] لینک مستقیم قبلاً توسط موتور/دسته دیگری پردازش شده است: {item['link']}", flush=True)
+        print(f"[NEWS] لینک مستقیم قبلاً پردازش شده است: {item['link']}", flush=True)
         return 0
     try:
-        translated = translate_source_item(source, item)
+        translated = translate_source_item(source, item, provider=provider)
         if translated is None:
             db_set_pending_status(row_id, "rejected")
             db_add_seen(source["key"], item)
@@ -1051,10 +1110,8 @@ def process_direct_x_link(post_url):
         raise
     review_text = review_message_text(source, item, translated["title"], translated["summary"])
     keyboard = {"inline_keyboard": [
-        [
-            {"text": "✅ تأیید و انتشار", "callback_data": f"approve_news:{row_id}"},
-            {"text": "❌ رد خبر", "callback_data": f"reject_news:{row_id}"},
-        ],
+        [{"text": "✅ تأیید و انتشار", "callback_data": f"approve_news:{row_id}"},
+         {"text": "❌ رد خبر", "callback_data": f"reject_news:{row_id}"}],
         [{"text": "✏️ اصلاح متن", "callback_data": f"edit_news:{row_id}"}],
         [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
     ]}
@@ -1068,9 +1125,9 @@ def process_direct_x_link(post_url):
     with db_connect() as conn:
         with conn.cursor() as cur:
             cur.execute("UPDATE news_pending SET review_chat_id=%s, review_message_id=%s WHERE id=%s",
-                        (str(review_chat), review_message_id, row_id))
+                        (review_chat, review_message_id, row_id))
         conn.commit()
-    print(f"[NEWS] پست مستقیم @{account} برای بازبینی ارسال شد.", flush=True)
+    print(f"[NEWS] پست منتخب {info['platform']} با {provider} برای بازبینی ارسال شد.", flush=True)
     return 1
 
 
@@ -1256,6 +1313,15 @@ def ai_choice_keyboard(source_key):
     ]}
 
 
+def direct_ai_choice_keyboard():
+    return {"inline_keyboard": [
+        [{"text": "✨ Gemini (اصلی)", "callback_data": "direct_ai:gemini"}],
+        [{"text": "⚡ SambaNova", "callback_data": "direct_ai:sambanova"}],
+        [{"text": "☁️ Cloudflare AI", "callback_data": "direct_ai:cloudflare"}],
+        [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
+    ]}
+
+
 def show_ai_choice(chat_id, source, message=None):
     text_value = f"🤖 <b>انتخاب هوش مصنوعی</b>\n\nبرای ساخت خبر {e(source['name'])} کدام مدل را استفاده کنیم؟"
     if message:
@@ -1271,6 +1337,7 @@ def home_keyboard():
         [{"text": "🏴‍☠️ اخبار وان‌پیس", "callback_data": "source:onepiece"}],
         [{"text": "🎌 اخبار انیمه", "callback_data": "source:anime"}],
         [{"text": "🎬 اخبار هالیوود", "callback_data": "source:hollywood"}],
+        [{"text": "🔗 پست با لینک منتخب", "callback_data": "direct_link"}],
         [{"text": "📋 پست‌های منتشرنشده امروز", "callback_data": "today_pending"}],
     ]}
 
@@ -1319,11 +1386,37 @@ def handle_telegram_updates():
                         continue
                     if data_value == "home":
                         db_set_state(f"edit_pending_{sender_id}", "")
+                        db_set_state(f"direct_link_wait_{sender_id}", "")
+                        db_set_state(f"direct_link_value_{sender_id}", "")
                         tg("answerCallbackQuery", callback_query_id=callback_query["id"])
                         show_home(chat_id, msg)
                     elif data_value == "today_pending":
                         tg("answerCallbackQuery", callback_query_id=callback_query["id"])
                         show_today_pending(chat_id)
+                    elif data_value == "direct_link":
+                        db_set_state(f"direct_link_wait_{sender_id}", "1")
+                        tg("answerCallbackQuery", callback_query_id=callback_query["id"])
+                        tg("sendMessage", chat_id=chat_id,
+                           text="🔗 لینک یک پست عمومی از X (Twitter)، Instagram یا Telegram را بفرست.\nمثال: لینک یک توییت، پست/ریل اینستاگرام یا پیام یک کانال عمومی تلگرام.",
+                           reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
+                    elif data_value.startswith("direct_ai:"):
+                        provider = data_value.split(":", 1)[1]
+                        if provider not in ("gemini", "sambanova", "cloudflare"):
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="موتور نامعتبر است.", show_alert=True)
+                        else:
+                            saved_link = db_get_state(f"direct_link_value_{sender_id}", "")
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text=f"در حال پردازش با {provider}...")
+                            if not saved_link:
+                                tg("sendMessage", chat_id=chat_id, text="لینک ذخیره‌شده پیدا نشد؛ دوباره از صفحه اصلی شروع کن.", reply_markup=home_keyboard())
+                            else:
+                                db_set_state(f"direct_link_value_{sender_id}", "")
+                                try:
+                                    count = process_direct_post(saved_link, provider=provider, review_chat_id=chat_id)
+                                    result_text = "📝 پست برای بازبینی آماده شد." if count else "ℹ️ این لینک قبلاً پردازش شده یا خبر قابل‌تأییدی نداشت."
+                                    tg("sendMessage", chat_id=chat_id, text=result_text, reply_markup=home_keyboard())
+                                except Exception as ex:
+                                    print(f"[DIRECT LINK ERROR] {ex}", flush=True)
+                                    tg("sendMessage", chat_id=chat_id, text=f"❌ پردازش لینک ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
                     elif data_value.startswith("source:"):
                         key = data_value.split(":", 1)[1]
                         source = next((x for x in NEWS_SOURCES if x["key"] == key), None)
@@ -1377,7 +1470,23 @@ def handle_telegram_updates():
                     continue
 
                 if text_value.startswith("/start"):
+                    db_set_state(f"direct_link_wait_{sender_id}", "")
+                    db_set_state(f"direct_link_value_{sender_id}", "")
                     show_home(chat_id)
+                    continue
+
+                # دریافت لینک منتخب؛ پس از دریافت، انتخاب موتور هوش مصنوعی نمایش داده می‌شود.
+                if db_get_state(f"direct_link_wait_{sender_id}", "") == "1" and text_value:
+                    try:
+                        parse_supported_post_url(text_value)
+                        db_set_state(f"direct_link_wait_{sender_id}", "")
+                        db_set_state(f"direct_link_value_{sender_id}", text_value)
+                        tg("sendMessage", chat_id=chat_id,
+                           text="🤖 لینک دریافت شد. با کدام هوش مصنوعی پردازش شود؟\nترتیب پیشنهادی: Gemini (اصلی)، سپس SambaNova و Cloudflare.",
+                           reply_markup=direct_ai_choice_keyboard())
+                    except Exception as ex:
+                        tg("sendMessage", chat_id=chat_id, text=f"⚠️ {str(ex)}\nلینک درست را دوباره بفرست یا از صفحه اصلی برگرد.",
+                           reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
                     continue
 
                 # اگر ادمین وارد حالت اصلاح شده باشد، متن جدید فوراً منتشر می‌شود.
@@ -1407,15 +1516,10 @@ def handle_telegram_updates():
                             tg("sendMessage", chat_id=chat_id, text="❌ خطا هنگام بررسی منبع.", reply_markup=home_keyboard())
                         continue
 
-                direct_link = re.search(r"https?://(?:www\.)?(?:x\.com|twitter\.com)/[A-Za-z0-9_]+/status/\d+", text_value, re.IGNORECASE)
-                if direct_link:
-                    tg("sendMessage", chat_id=chat_id, text="🔎 لینک دریافت شد؛ در حال پردازش...")
-                    try:
-                        count = process_direct_x_link(direct_link.group(0))
-                        tg("sendMessage", chat_id=chat_id, text="✅ پست منتشر شد." if count else "ℹ️ پست جدیدی پردازش نشد.", reply_markup=home_keyboard())
-                    except Exception as ex:
-                        print(f"[DIRECT LINK ERROR] {ex}", flush=True)
-                        tg("sendMessage", chat_id=chat_id, text="❌ پردازش لینک ناموفق بود.", reply_markup=home_keyboard())
+                if re.search(r"https?://", text_value, re.I):
+                    tg("sendMessage", chat_id=chat_id,
+                       text="برای تبدیل لینک به پست، از دکمه «🔗 پست با لینک منتخب» در صفحه اصلی استفاده کن.",
+                       reply_markup=home_keyboard())
             time.sleep(1)
         except Exception as ex:
             print(f"[UPDATE POLL] {ex}", flush=True)
