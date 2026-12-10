@@ -584,7 +584,21 @@ def _extract_gemini_text(response):
         raise Exception(f"خطای Gemini (HTTP {response.status_code}): {message[:500]}")
 
     try:
-        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        candidate = data["candidates"][0]
+
+        print(
+            f"[Gemini Finish Reason] {candidate.get('finishReason', 'UNKNOWN')}",
+            flush=True,
+        )
+
+        parts = candidate.get("content", {}).get("parts", [])
+        text_parts = [
+            part["text"]
+            for part in parts
+            if isinstance(part, dict) and "text" in part
+        ]
+
+        return "".join(text_parts).strip()
     except (KeyError, IndexError, TypeError):
         raise Exception("Gemini متن قابل‌استفاده‌ای برنگرداند.")
 
