@@ -1077,8 +1077,52 @@ def fetch_instagram_post_metadata(post_url):
     }
 
 
+
+def fetch_youtube_video_metadata(video_id):
+    """Fetch public YouTube metadata without downloading the audiovisual file."""
+    canonical = f"https://www.youtube.com/watch?v={video_id}"
+    title, channel, description = "", "YouTube", ""
+    thumbnail = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+    try:
+        response = requests.get("https://www.youtube.com/oembed",
+            params={"url": canonical, "format": "json"},
+            headers={"User-Agent": "Mozilla/5.0 NakamaIranBot/1.0"}, timeout=(10, 20))
+        response.raise_for_status()
+        data = response.json()
+        title = clean_html(data.get("title", ""))
+        channel = clean_html(data.get("author_name", "YouTube")) or "YouTube"
+        thumbnail = data.get("thumbnail_url") or thumbnail
+    except Exception as ex:
+        print(f"[YOUTUBE OEMBED] {video_id}: {ex}", flush=True)
+    try:
+        response = requests.get(canonical,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36", "Accept-Language": "en-US,en;q=0.9"},
+            timeout=(12, 25))
+        response.raise_for_status()
+        meta = {}
+        for tag in re.findall(r"<meta\b[^>]*>", response.text, flags=re.I):
+            attrs = {k.lower(): html.unescape(v) for k, v in re.findall(r"([\w:-]+)=[\"'](.*?)[\"']", tag)}
+            key = attrs.get("property") or attrs.get("name")
+            if key:
+                meta[key.lower()] = attrs.get("content", "")
+        title = title or clean_html(meta.get("og:title", ""))
+        description = clean_html(meta.get("og:description") or meta.get("description") or "")
+        thumbnail = meta.get("og:image") or thumbnail
+        channel = clean_html(meta.get("author") or channel) or "YouTube"
+    except Exception as ex:
+        print(f"[YOUTUBE PAGE] {video_id}: {ex}", flush=True)
+    if not title:
+        raise RuntimeError("اطلاعات عمومی این ویدئوی YouTube دریافت نشد؛ ممکن است ویدئو خصوصی، حذف‌شده یا محدود باشد.")
+    if len(description) < 30:
+        raise RuntimeError("عنوان ویدئو دریافت شد، اما توضیحات عمومی کافی برای ساخت خبر وجود ندارد؛ برای جلوگیری از تولید اطلاعات حدسی، این لینک پردازش نشد.")
+    return {"title": title[:500], "description": description[:5000],
+            "link": canonical, "published": datetime.now(timezone.utc).isoformat(),
+            "source": f"YouTube / {channel}",
+            "image_urls": [thumbnail] if thumbnail.startswith("https://") else [],
+            "video_url": ""}
+
 def parse_supported_post_url(post_url):
-    """تشخیص لینک عمومی پست از X، Instagram یا Telegram و ساخت مسیر RSSHub."""
+    """تشخیص لینک عمومی پست از X، Instagram، Telegram یا YouTube."""
     value = post_url.strip().rstrip("/ ")
     m = re.search(r"https?://(?:www\.)?(?:x\.com|twitter\.com)/([A-Za-z0-9_]+)/status/(\d+)", value, re.I)
     if m:
@@ -1104,7 +1148,20 @@ def parse_supported_post_url(post_url):
                 "canonical": f"https://t.me/{channel}/{post_id}",
                 "feed_path": f"/telegram/channel/{channel}",
                 "name": f"پست تلگرام از @{channel}"}
-    raise ValueError("لینک پشتیبانی نمی‌شود. لینک یک پست عمومی از X، Instagram یا Telegram بفرست.")
+    # YouTube watch, youtu.be, Shorts, Live and Embed URLs.
+    youtube_patterns = [
+        r"https?://(?:www\.|m\.)?youtube\.com/watch\?(?:[^#\s]*&)?v=([A-Za-z0-9_-]{11})",
+        r"https?://youtu\.be/([A-Za-z0-9_-]{11})",
+        r"https?://(?:www\.|m\.)?youtube\.com/(?:shorts|live|embed)/([A-Za-z0-9_-]{11})",
+    ]
+    for pattern in youtube_patterns:
+        match = re.search(pattern, value, re.I)
+        if match:
+            video_id = match.group(1)
+            return {"platform": "youtube", "account": "YouTube", "post_id": video_id,
+                    "canonical": f"https://www.youtube.com/watch?v={video_id}",
+                    "feed_path": "", "name": "ویدئوی منتخب YouTube"}
+    raise ValueError("لینک پشتیبانی نمی‌شود. لینک یک پست عمومی از X، Instagram، Telegram یا YouTube بفرست.")
 
 
 def process_direct_post(post_url, provider="gemini", review_chat_id=None):
@@ -1118,6 +1175,8 @@ def process_direct_post(post_url, provider="gemini", review_chat_id=None):
     }
     if info["platform"] == "instagram":
         item = fetch_instagram_post_metadata(info["canonical"])
+    elif info["platform"] == "youtube":
+        item = fetch_youtube_video_metadata(info["post_id"])
     else:
         items = None
         last_error = None
@@ -1608,7 +1667,7 @@ def handle_telegram_updates():
                         db_set_state(f"direct_link_wait_{sender_id}", "1")
                         tg("answerCallbackQuery", callback_query_id=callback_query["id"])
                         tg("sendMessage", chat_id=chat_id,
-                           text="🔗 لینک یک پست عمومی از X (Twitter)، Instagram یا Telegram را بفرست.\nمثال: لینک یک توییت، پست/ریل اینستاگرام یا پیام یک کانال عمومی تلگرام.",
+                           text="🔗 لینک یک پست عمومی از X (Twitter)، Instagram، Telegram یا YouTube را بفرست.\nمثال: لینک توییت، پست/ریل اینستاگرام، پیام کانال تلگرام یا ویدئوی YouTube.",
                            reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
                     elif data_value.startswith("direct_ai:"):
                         provider = data_value.split(":", 1)[1]
