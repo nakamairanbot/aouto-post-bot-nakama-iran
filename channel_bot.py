@@ -931,7 +931,8 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 ADMIN_USER_IDS = {x.strip() for x in os.environ.get("ADMIN_USER_IDS", "").split(",") if x.strip()}
 TELEGRAM_POLL_SECONDS = 2
 REVIEW_HOURS = 2
-MAX_ITEMS_PER_SOURCE = 100
+MAX_ITEMS_PER_SOURCE = 2
+GEMINI_MAX_ATTEMPTS = 3
 
 NEWS_SOURCES = [
     {
@@ -1133,15 +1134,23 @@ def translate_source_item(source, item):
 خروجی فقط JSON معتبر باشد:
 {{"title":"عنوان فارسی دقیق","summary":"ترجمه فارسی کامل و وفادار متن پست"}}
 """.strip()
-    response = requests.post(
-        GEMINI_URL,
-        headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
-        json={
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048, "responseMimeType": "application/json"},
-        },
-        timeout=120,
-    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048, "responseMimeType": "application/json"},
+    }
+    response = None
+    for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
+        response = requests.post(
+            GEMINI_URL,
+            headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
+            json=payload,
+            timeout=120,
+        )
+        if response.status_code != 503 or attempt == GEMINI_MAX_ATTEMPTS:
+            break
+        delay = 2 ** attempt
+        print(f"[Gemini] خطای 503؛ تلاش {attempt + 1}/{GEMINI_MAX_ATTEMPTS} پس از {delay} ثانیه.", flush=True)
+        time.sleep(delay)
     raw = _extract_gemini_text(response)
     parsed = _parse_news_json(raw)
     if "NO_VERIFIED_NEWS" in raw or parsed is None:
@@ -1220,50 +1229,58 @@ def process_direct_x_link(post_url):
     return 1
 
 
-def process_source(source):
-    print(f"[NEWS] بررسی دستی @{source['account']}", flush=True)
-    items = fetch_source_news(source)
-    if not items:
-        print(f"[NEWS] فیدی از @{source['account']} دریافت نشد.", flush=True)
-        return 0
-
-    # فقط پست‌هایی بررسی شوند که تاریخ انتشارشان در منطقه زمانی تهران،
-    # با تاریخ امروز برابر است. این فیلتر در هر بار اجرای دستور دوباره اعمال می‌شود.
+def get_today_unseen_items(source):
+    items = fetch_source_news(source) or []
     today_tehran = datetime.now(ZoneInfo(TIMEZONE)).date()
-    today_items = []
+    eligible = []
     for item in items:
         published = parse_feed_date(item.get("published"))
         if published and published.astimezone(ZoneInfo(TIMEZONE)).date() == today_tehran:
-            today_items.append(item)
+            if not db_is_seen(source["key"], item["link"]):
+                eligible.append(item)
+    return eligible, len(items), today_tehran
 
+
+def channels_status_text():
+    lines = ["📊 وضعیت خبرهای ارسال‌نشده (پست‌های امروز):"]
+    for source in NEWS_SOURCES:
+        eligible, total, today = get_today_unseen_items(source)
+        lines.append(f"• {source['name']}: {len(eligible)} پست")
+    return "\n".join(lines)
+
+
+def process_source(source):
+    print(f"[NEWS] بررسی دستی @{source['account']}", flush=True)
+    candidates, total, today_tehran = get_today_unseen_items(source)
     print(
         f"[NEWS] تاریخ مبنا: {today_tehran.isoformat()} ({TIMEZONE})؛ "
-        f"{len(today_items)} پست از {len(items)} پست فید مربوط به امروز است.",
+        f"{len(candidates)} پست ارسال‌نشده از امروز (از {total} پست فید). سقف این اجرا: {MAX_ITEMS_PER_SOURCE}.",
         flush=True,
     )
-
     processed_count = 0
-    for item in today_items:
-        if db_is_seen(source["key"], item["link"]):
-            continue
-        # اگر ترجمه یا ارسال به گروه خطا داد، این پست seen نمی‌شود و اجرای بعدی دوباره تلاش می‌کند.
-        translated = translate_source_item(source, item)
-        if translated is None:
-            print(f"[NEWS] محتوای قابل ترجمه نبود؛ از صف انتشار رد شد: {item['link']}", flush=True)
+    for item in candidates[:MAX_ITEMS_PER_SOURCE]:
+        try:
+            translated = translate_source_item(source, item)
+            if translated is None:
+                print(f"[NEWS] محتوای قابل ترجمه نبود؛ رد شد: {item['link']}", flush=True)
+                db_add_seen(source["key"], item)
+                continue
+            caption = f"{source['heading']}\n\n<b>{e(translated['title'])}</b>\n\n{e(translated['summary'])}"
+            followup = footer(source["hashtags"])
+            full_text = caption + "\n\n" + followup
+            sent = send_news_with_images(
+                caption, item.get("image_urls", []), full_text, followup,
+                video_url=item.get("video_url", ""),
+            )
+            if not sent or not sent.get("ok"):
+                raise RuntimeError("ارسال خبر به کانال ناموفق بود.")
             db_add_seen(source["key"], item)
+            processed_count += 1
+            print(f"[NEWS] خبر @{source['account']} مستقیماً در کانال منتشر شد.", flush=True)
+        except Exception as ex:
+            # خبر ناموفق seen نمی‌شود؛ اجرای بعدی دوباره آن را امتحان می‌کند.
+            print(f"[NEWS ITEM ERROR] @{source['account']} {item.get('link')}: {ex}", flush=True)
             continue
-        caption = f"{source['heading']}\n\n<b>{e(translated['title'])}</b>\n\n{e(translated['summary'])}"
-        followup = footer(source["hashtags"])
-        full_text = caption + "\n\n" + followup
-        sent = send_news_with_images(
-            caption, item.get("image_urls", []), full_text, followup,
-            video_url=item.get("video_url", ""),
-        )
-        if not sent or not sent.get("ok"):
-            raise RuntimeError("ارسال خبر مستقیم به کانال ناموفق بود؛ خبر در فهرست تکراری‌ها ثبت نشد.")
-        db_add_seen(source["key"], item)
-        processed_count += 1
-        print(f"[NEWS] خبر @{source['account']} مستقیماً در کانال منتشر شد.", flush=True)
     return processed_count
 
 
@@ -1328,6 +1345,17 @@ def handle_telegram_updates():
                     command = text_value.split()[0].split("@")[0].lower()
                     is_review_group = chat_id == str(REVIEW_CHAT_ID)
                     is_authorized_private = chat.get("type") == "private" and sender_id in ADMIN_USER_IDS
+                    if command == "/chanells-status":
+                        if not (is_review_group or is_authorized_private):
+                            tg("sendMessage", chat_id=chat_id, text="⛔ اجازه اجرای این دستور را نداری.")
+                            continue
+                        try:
+                            tg("sendMessage", chat_id=chat_id, text=channels_status_text())
+                        except Exception as ex:
+                            print(f"[STATUS ERROR] {ex}", flush=True)
+                            tg("sendMessage", chat_id=chat_id, text="❌ دریافت وضعیت کانال‌ها ناموفق بود؛ لاگ Render را بررسی کن.")
+                        continue
+
                     if command in command_sources:
                         if not (is_review_group or is_authorized_private):
                             tg("sendMessage", chat_id=chat_id, text="⛔ اجازه اجرای این دستور را نداری.")
