@@ -55,6 +55,9 @@ X_ACCOUNT = "pewpiece"  # منبع فعلی اخبار: @pewpiece
 # این‌ها فقط آینه‌های یک منبع‌اند؛ تنها حساب خبری همان X_ACCOUNT است.
 RSSHUB_INSTANCES = [
     "https://rsshub.rss.tips",
+    "https://rsshub.app",
+    "https://rsshub.rssforever.com",
+    "https://hub.slarker.me",
 ]
 X_FEED_PATH = f"/twitter/user/{X_ACCOUNT}/exclude_replies"
 
@@ -293,7 +296,7 @@ def fetch_news_from_feed(feed_url):
                 "User-Agent": "Mozilla/5.0 (compatible; NakamaIranNewsBot/1.0)",
                 "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
             },
-            timeout=35,
+            timeout=(15, 60),
             allow_redirects=True,
         )
         response.raise_for_status()
@@ -1077,12 +1080,19 @@ def process_direct_post(post_url, provider="gemini", review_chat_id=None):
         items = None
         last_error = None
         for instance in RSSHUB_INSTANCES:
-            try:
-                items = fetch_news_from_feed(instance.rstrip("/") + info["feed_path"])
-                if items:
-                    break
-            except Exception as ex:
-                last_error = ex
+            # هر آینه را حداکثر دو بار امتحان کن؛ یک timeout موقت نباید کل لینک را خراب کند.
+            for attempt in range(2):
+                try:
+                    items = fetch_news_from_feed(instance.rstrip("/") + info["feed_path"])
+                    if items:
+                        break
+                    last_error = f"{instance}: فید خالی یا غیرقابل‌خواندن بود"
+                except Exception as ex:
+                    last_error = ex
+                if attempt == 0:
+                    time.sleep(2)
+            if items:
+                break
         if not items:
             raise RuntimeError(f"دریافت پست از لینک ناموفق بود؛ ممکن است پست خصوصی/حذف‌شده باشد یا RSSHub آن را پشتیبانی نکند. {last_error or ''}")
         item = next((x for x in items if info["post_id"] in x.get("link", "")), None)
