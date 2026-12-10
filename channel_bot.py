@@ -740,7 +740,7 @@ def generate_onepiece_news():
                 "contents": [{"parts": [{"text": instruction}]}],
                 "generationConfig": {
                     "temperature": 0.2,
-                    "maxOutputTokens": 2048,
+                    "maxOutputTokens": 3000,
                     "responseMimeType": "application/json",
                 },
             },
