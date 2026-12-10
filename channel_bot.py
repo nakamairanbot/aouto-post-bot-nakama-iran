@@ -833,7 +833,7 @@ def sambanova_request(prompt):
             json={
                 "model": SAMBANOVA_MODEL,
                 "messages": [
-                    {"role": "system", "content": "Return only valid JSON with keys title and summary. Do not use markdown."},
+                    {"role": "system", "content": "Follow the user's requested output format exactly. Return only the requested content; do not add markdown fences or unrelated fields."},
                     {"role": "user", "content": prompt},
                 ],
                 "temperature": 0.2,
@@ -852,7 +852,7 @@ def sambanova_request(prompt):
             retry_payload["model"] = CLOUDFLARE_FALLBACK_MODEL
         except Exception:
             retry_payload = {"model": CLOUDFLARE_FALLBACK_MODEL, "messages": [
-                {"role": "system", "content": "Return only valid JSON with keys title and summary. Do not use markdown."},
+                {"role": "system", "content": "Follow the user requested output format exactly. Return only the requested content; do not add markdown fences or unrelated fields."},
                 {"role": "user", "content": prompt}], "temperature": 0.2, "max_tokens": 2048, "stream": False}
         response = requests.post(
             CLOUDFLARE_URL,
@@ -898,7 +898,7 @@ def cloudflare_request(prompt):
             json={
                 "model": CLOUDFLARE_MODEL,
                 "messages": [
-                    {"role": "system", "content": "Return only valid JSON with keys title and summary. Do not use markdown."},
+                    {"role": "system", "content": "Follow the user requested output format exactly. Return only the requested content; do not add markdown fences or unrelated fields."},
                     {"role": "user", "content": prompt},
                 ],
                 "temperature": 0.2,
@@ -919,7 +919,7 @@ def cloudflare_request(prompt):
             retry_payload["model"] = CLOUDFLARE_FALLBACK_MODEL
         except Exception:
             retry_payload = {"model": CLOUDFLARE_FALLBACK_MODEL, "messages": [
-                {"role": "system", "content": "Return only valid JSON with keys title and summary. Do not use markdown."},
+                {"role": "system", "content": "Follow the user requested output format exactly. Return only the requested content; do not add markdown fences or unrelated fields."},
                 {"role": "user", "content": prompt}], "temperature": 0.2, "max_tokens": 2048, "stream": False}
         response = requests.post(
             CLOUDFLARE_URL,
@@ -935,13 +935,55 @@ def cloudflare_request(prompt):
     if response.status_code in (500, 502, 503, 504):
         raise RuntimeError(f"Cloudflare Workers AI موقتاً در دسترس نیست (HTTP {response.status_code}): {response.text[:300]}")
     if not response.ok:
-        raise RuntimeError(f"Cloudflare Workers AI HTTP {response.status_code}: {response.text[:500]}")
+        body_preview = (response.text or "<بدون بدنه>")[:500]
+        raise RuntimeError(
+            f"Cloudflare Workers AI HTTP {response.status_code}; "
+            f"Content-Type={response.headers.get('Content-Type', 'نامشخص')}; "
+            f"پاسخ: {body_preview}"
+        )
 
-    data = response.json()
+    # بعضی پاسخ‌های Workers AI ممکن است با HTTP موفق اما بدنه خالی،
+    # HTML یا JSON با ساختار متفاوت برگردند. خطای خام JSON را به‌جای
+    # پیام مبهم 'Expecting value' به خطای قابل‌تشخیص تبدیل می‌کنیم.
+    body = response.text or ""
+    if not body.strip():
+        raise RuntimeError(
+            f"Cloudflare پاسخ خالی برگرداند (HTTP {response.status_code}, "
+            f"Content-Type={response.headers.get('Content-Type', 'نامشخص')})."
+        )
     try:
-        return data["choices"][0]["message"]["content"].strip()
-    except (KeyError, IndexError, TypeError, AttributeError):
-        raise RuntimeError(f"Cloudflare پاسخ متنی قابل‌استفاده‌ای برنگرداند: {str(data)[:400]}")
+        data = response.json()
+    except ValueError:
+        raise RuntimeError(
+            f"پاسخ Cloudflare JSON معتبر نبود (HTTP {response.status_code}, "
+            f"Content-Type={response.headers.get('Content-Type', 'نامشخص')}): "
+            f"{body[:350]!r}"
+        )
+
+    # ساختار استاندارد OpenAI-compatible و ساختار قدیمی Workers AI را پوشش بده.
+    content = None
+    try:
+        content = data.get("choices", [])[0].get("message", {}).get("content")
+    except (AttributeError, IndexError, TypeError):
+        content = None
+    if not content and isinstance(data.get("result"), dict):
+        result = data["result"]
+        try:
+            content = result.get("choices", [])[0].get("message", {}).get("content")
+        except (AttributeError, IndexError, TypeError):
+            content = None
+        if not content:
+            content = result.get("response")
+    if isinstance(content, list):
+        content = "\n".join(
+            str(part.get("text", "")) for part in content if isinstance(part, dict)
+        )
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError(
+            "Cloudflare پاسخ JSON داد اما متن مدل خالی بود یا ساختار ناشناخته داشت: "
+            f"{json.dumps(data, ensure_ascii=False)[:500]}"
+        )
+    return content.strip()
 
 
 def translate_source_item(source, item, provider="gemini"):
