@@ -1384,29 +1384,97 @@ def translate_onepiece_fact(item, provider="gemini"):
     return parsed
 
 
+def fetch_pewpiece_from_fxtwitter_api(max_pages=3):
+    """Fetch recent Pewpiece timeline pages from the documented FxTwitter API."""
+    base_url = "https://api.fxtwitter.com/2/profile/pewpiece/statuses"
+    cursor = None
+    results = []
+    for page in range(max_pages):
+        params = {"count": 100, "with_replies": "false"}
+        if cursor:
+            params["cursor"] = cursor
+        response = requests.get(
+            base_url,
+            params=params,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; NakamaIranNewsBot/1.0)",
+                     "Accept": "application/json"},
+            timeout=(15, 45),
+        )
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict) or data.get("code") not in (1, 200):
+            raise RuntimeError(f"FxTwitter API پاسخ معتبر نداد: {str(data)[:300]}")
+        statuses = data.get("results") or []
+        for status in statuses:
+            if not isinstance(status, dict) or status.get("type") == "tombstone":
+                continue
+            text_value = clean_html(str(status.get("text") or ""))
+            link = str(status.get("url") or "").strip()
+            created = status.get("created_at") or status.get("createdAt")
+            if not link and status.get("id"):
+                link = f"https://x.com/pewpiece/status/{status['id']}"
+            if not text_value or not link or not created:
+                continue
+            media = status.get("media") or {}
+            image_urls = []
+            for photo in media.get("photos") or []:
+                if isinstance(photo, dict) and photo.get("url"):
+                    image_urls.append(photo["url"])
+            video_url = ""
+            for video in media.get("videos") or []:
+                if not isinstance(video, dict):
+                    continue
+                for fmt in sorted(video.get("formats") or [], key=lambda x: x.get("bitrate", 0), reverse=True):
+                    if fmt.get("container") == "mp4" and fmt.get("url"):
+                        video_url = fmt["url"]
+                        break
+                if video_url:
+                    break
+            results.append({
+                "title": text_value[:500],
+                "description": text_value[:3000],
+                "link": link,
+                "published": str(created),
+                "source": "X @pewpiece",
+                "image_urls": image_urls[:10],
+                "video_url": video_url,
+            })
+        cursor_data = data.get("cursor") or {}
+        next_cursor = cursor_data.get("bottom")
+        if not statuses or not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
+    results.sort(key=lambda item: item.get("published", ""), reverse=True)
+    return results
+
+
 def process_onepiece_fact(provider="gemini", review_chat_id=None):
     """Choose a random publication date from available unseen Pewpiece posts, then a random post on that date."""
     source = _source_for_key("onepiece_fact")
-    # برای فکت، به‌جای پیش‌فرض ۵ تا ۲۰ پست، از RSSHub می‌خواهیم تا ۱۰۰
-    # پست اخیر حساب را برگرداند. این دامنه فقط مخصوص فکت است و دسته‌های خبری
-    # دیگر را تغییر نمی‌دهد.
-    # منبع جایگزین مستقل از RSSHub: فید پروفایل FxTwitter/FxEmbed.
-    # این فید برای دریافت پست‌های عمومی حساب استفاده می‌شود؛ اگر در دسترس نبود،
-    # مسیر RSSHub با تعداد درخواستی ۱۰۰ پست به‌عنوان fallback امتحان می‌شود.
-    global X_ACCOUNT
-    previous_account = X_ACCOUNT
-    X_ACCOUNT = "pewpiece"
-    fxtwitter_feed = "https://fxtwitter.com/pewpiece/feed.xml"
-    items = fetch_news_from_feed(fxtwitter_feed) or []
-    if items:
-        print(f"[ONEPIECE FACT] FxTwitter feed returned {len(items)} Pewpiece post(s)", flush=True)
-    else:
-        print("[ONEPIECE FACT] FxTwitter unavailable/empty; trying RSSHub fallback", flush=True)
-        items = fetch_source_news(
-            {"account": "pewpiece"},
-            route_params="count=100&includeReplies=0&includeRts=0",
-        ) or []
-    X_ACCOUNT = previous_account
+    items = []
+    try:
+        items = fetch_pewpiece_from_fxtwitter_api(max_pages=3)
+        print(f"[ONEPIECE FACT] FxTwitter API returned {len(items)} Pewpiece post(s)", flush=True)
+    except Exception as api_error:
+        print(f"[ONEPIECE FACT] FxTwitter API unavailable: {api_error}; trying RSS alternatives", flush=True)
+        # فید FxEmbed رسمی؛ از دامنه جایگزین همان پروژه هم استفاده می‌کنیم.
+        for feed_url in (
+            "https://fxtwitter.com/pewpiece/feed.xml?count=100&with_replies=0",
+            "https://fixupx.com/pewpiece/feed.xml?count=100&with_replies=0",
+        ):
+            try:
+                items = fetch_news_from_feed(feed_url) or []
+                if items:
+                    print(f"[ONEPIECE FACT] FxEmbed RSS returned {len(items)} Pewpiece post(s)", flush=True)
+                    break
+            except Exception as feed_error:
+                print(f"[ONEPIECE FACT] FxEmbed RSS failed: {feed_error}", flush=True)
+        if not items:
+            print("[ONEPIECE FACT] FxEmbed unavailable/empty; trying RSSHub fallback", flush=True)
+            items = fetch_source_news(
+                {"account": "pewpiece"},
+                route_params="count=100&includeReplies=0&includeRts=0",
+            ) or []
     print(f"[ONEPIECE FACT] fetched {len(items)} Pewpiece post(s) for random-date selection", flush=True)
     candidates_by_date = {}
     for item in items:
