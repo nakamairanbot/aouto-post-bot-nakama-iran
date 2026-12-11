@@ -728,17 +728,39 @@ def db_set_state(key, value):
 def fetch_source_news(source, route_params=None):
     global X_ACCOUNT, X_FEED_PATH
     X_ACCOUNT = source["account"]
-    # امکان تنظیم پارامترهای اختصاصی RSSHub برای مسیرهایی مثل آرشیو گسترده‌تر.
-    # مقدار پیش‌فرض سایر دسته‌ها بدون تغییر باقی می‌ماند.
+    # ابتدا مسیر معمولی RSSHub امتحان می‌شود. فقط برای منبع انیمه، اگر تمام
+    # آینه‌ها شکست خوردند، یک بار دیگر با Web API اجباری RSSHub تلاش می‌کنیم.
     route = route_params or "exclude_replies"
-    X_FEED_PATH = f"/twitter/user/{X_ACCOUNT}/{route}"
-    all_items = []
-    for instance in RSSHUB_INSTANCES:
-        url = instance.rstrip("/") + X_FEED_PATH
-        items = fetch_news_from_feed(url)
-        if items is not None:
-            all_items = items
+    route_candidates = [route]
+    if source.get("key") == "anime" and route_params is None:
+        route_candidates.append("forceWebApi=1&includeReplies=0&includeRts=0")
+
+    all_items = None
+    for route_index, candidate_route in enumerate(route_candidates):
+        X_FEED_PATH = f"/twitter/user/{X_ACCOUNT}/{candidate_route}"
+        if route_index > 0:
+            print(
+                f"[X/RSSHub] مسیر معمولی برای @{X_ACCOUNT} در دسترس نبود؛ "
+                "تلاش جایگزین با forceWebApi=1 شروع شد.",
+                flush=True,
+            )
+        for instance in RSSHUB_INSTANCES:
+            url = instance.rstrip("/") + X_FEED_PATH
+            items = fetch_news_from_feed(url)
+            if items is not None:
+                all_items = items
+                break
+        if all_items is not None:
             break
+
+    if all_items is None:
+        print(
+            f"[X/RSSHub] دریافت فید @{X_ACCOUNT} با مسیر معمولی و جایگزین ناموفق بود؛ "
+            "هیچ خبری برای پردازش وجود ندارد.",
+            flush=True,
+        )
+        return []
+
     all_items.sort(key=lambda x: x.get("published", ""))
     return all_items
 
