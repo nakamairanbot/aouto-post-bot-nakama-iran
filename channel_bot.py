@@ -1461,12 +1461,23 @@ def build_forwarded_telegram_item(message, sender_id):
     text = (message.get("caption") or message.get("text") or "").strip()
     if not text:
         raise ValueError("پیام فورواردشده متن یا کپشن ندارد؛ لطفاً پیامی بفرست که توضیح متنی داشته باشد.")
-    photos = message.get("photo") or []
-    if not photos:
+    # Telegram sends each item of an album as a separate update. The polling
+    # loop combines those updates into _album_photo_sets before this function.
+    photo_sets = message.get("_album_photo_sets") or [message.get("photo") or []]
+    photo_file_ids = []
+    unique_photo_ids = []
+    for photo_set in photo_sets:
+        if not photo_set:
+            continue
+        best_photo = max(photo_set, key=lambda x: int(x.get("file_size", 0)))
+        file_id = best_photo.get("file_id")
+        if file_id and file_id not in photo_file_ids:
+            photo_file_ids.append(file_id)
+        unique_id = best_photo.get("file_unique_id")
+        if unique_id:
+            unique_photo_ids.append(unique_id)
+    if not photo_file_ids:
         raise ValueError("در پیام فورواردشده عکسی پیدا نکردم. لطفاً پیام دارای عکس را فوروارد کن.")
-    photo_file_id = max(photos, key=lambda x: int(x.get("file_size", 0))).get("file_id")
-    if not photo_file_id:
-        raise ValueError("شناسه عکس از پیام فورواردشده دریافت نشد.")
 
     origin = message.get("forward_origin") or {}
     origin_chat = {}
@@ -1490,8 +1501,7 @@ def build_forwarded_telegram_item(message, sender_id):
         permalink = f"https://t.me/c/{chat_id[4:]}/{origin_message_id}"
     else:
         # لینک داخلی یکتا برای جلوگیری از پردازش دوباره پیام‌های بدون permalink عمومی
-        unique_photo = max(photos, key=lambda x: int(x.get("file_size", 0))).get("file_unique_id", "")
-        fingerprint = hashlib.sha256((text + "|" + unique_photo + "|" + str(origin_chat.get("title", ""))).encode("utf-8")).hexdigest()[:32]
+        fingerprint = hashlib.sha256((text + "|" + "|".join(unique_photo_ids) + "|" + str(origin_chat.get("title", ""))).encode("utf-8")).hexdigest()[:32]
         permalink = f"forwarded://{fingerprint}"
 
     first_line = next((line.strip() for line in text.splitlines() if line.strip()), "پیام منتخب تلگرام")
@@ -1501,7 +1511,7 @@ def build_forwarded_telegram_item(message, sender_id):
         "link": permalink,
         "published": datetime.now(timezone.utc).isoformat(),
         "source": "Telegram Forward",
-        "image_urls": [photo_file_id],
+        "image_urls": photo_file_ids[:10],
         "video_url": "",
     }
 
@@ -1820,7 +1830,47 @@ def handle_telegram_updates():
             if not data.get("ok"):
                 time.sleep(5)
                 continue
-            for update in data.get("result", []):
+            # Merge Telegram media-group updates into one synthetic message.
+            # Without this, Telegram's album (2-10 photos) is handled as
+            # independent updates and only its first photo reaches the post.
+            raw_updates = data.get("result", [])
+            album_groups = {}
+            for candidate in raw_updates:
+                candidate_message = candidate.get("message") or {}
+                group_id = candidate_message.get("media_group_id")
+                if group_id and candidate_message.get("photo"):
+                    group_key = (str(candidate_message.get("chat", {}).get("id", "")),
+                                 str(candidate_message.get("from", {}).get("id", "")), str(group_id))
+                    album_groups.setdefault(group_key, []).append(candidate)
+            consumed_album_updates = set()
+            normalized_updates = []
+            for candidate in raw_updates:
+                candidate_message = candidate.get("message") or {}
+                group_id = candidate_message.get("media_group_id")
+                if not group_id or not candidate_message.get("photo"):
+                    normalized_updates.append(candidate)
+                    continue
+                group_key = (str(candidate_message.get("chat", {}).get("id", "")),
+                             str(candidate_message.get("from", {}).get("id", "")), str(group_id))
+                if group_key in consumed_album_updates:
+                    continue
+                consumed_album_updates.add(group_key)
+                album_updates = album_groups.get(group_key, [candidate])
+                merged = dict(candidate_message)
+                merged["_album_photo_sets"] = [u.get("message", {}).get("photo", []) for u in album_updates]
+                # Album caption may be attached to any one of its messages.
+                if not (merged.get("caption") or merged.get("text")):
+                    for album_update in album_updates:
+                        album_message = album_update.get("message", {})
+                        album_caption = album_message.get("caption") or album_message.get("text")
+                        if album_caption:
+                            merged["caption"] = album_caption
+                            break
+                combined_update = dict(candidate)
+                combined_update["message"] = merged
+                normalized_updates.append(combined_update)
+
+            for update in normalized_updates:
                 offset = update["update_id"] + 1
                 db_set_state("telegram_update_offset", offset)
                 callback_query = update.get("callback_query")
