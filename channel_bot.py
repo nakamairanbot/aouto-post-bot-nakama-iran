@@ -318,35 +318,53 @@ def extract_tweet_images(item, description):
 
 
 def extract_tweet_video(item, description):
-    """آدرس مستقیم MP4 توییت را استخراج می‌کند؛ فایل ویدیو روی Render دانلود نمی‌شود."""
+    """استخراج لینک مستقیم MP4 از RSS/Atom و HTML توییت‌های X."""
+    raw = html.unescape(description or "").replace(r"\/", "/")
     candidates = []
-    decoded = html.unescape(description or "")
 
-    # ویدیوهای توییتر معمولاً از دامنه video.twimg.com ارائه می‌شوند.
-    candidates.extend(re.findall(
-        r"https://[^\s\"'<>]+?\.mp4(?:\?[^\s\"'<>]*)?",
-        decoded,
-        flags=re.IGNORECASE,
-    ))
-    candidates.extend(re.findall(
-        r"(?:src|href)=[\"']([^\"']*video\.twimg\.com/[^\"']+?\.mp4(?:\?[^\"']*)?)[\"']",
-        decoded,
-        flags=re.IGNORECASE,
-    ))
+    # لینک‌های ویدیو در RSSHub ممکن است داخل source، video، لینک HTML یا JSON جاسازی شده باشند.
+    patterns = [
+        r"https?://video\.twimg\.com/[^\s\"'<>\]]+",
+        r"(?:src|href|content|url)=[\"']([^\"']+)[\"']",
+        r"[\"'](?:video_url|videoUrl|playback_url|playbackUrl)[\"']\s*:\s*[\"']([^\"']+)[\"']",
+    ]
+    for pattern in patterns:
+        candidates.extend(re.findall(pattern, raw, flags=re.IGNORECASE))
 
-    # بعضی فیدها URL ویدیو را در تگ‌های enclosure/content می‌گذارند.
+    # در Atom/RSS ممکن است لینک ویدیو در media:content یا enclosure باشد.
     for element in item.iter():
-        media_url = element.attrib.get("url") or element.attrib.get("href")
-        media_type = element.attrib.get("type", "").lower()
-        if media_url and ("video" in media_type or ".mp4" in media_url.lower()):
+        if not isinstance(element.tag, str):
+            continue
+        tag = element.tag.lower()
+        media_url = element.attrib.get("url") or element.attrib.get("href") or ""
+        media_type = (element.attrib.get("type") or "").lower()
+        medium = (element.attrib.get("medium") or "").lower()
+        if media_url and (
+            "video" in media_type or medium == "video"
+            or "video.twimg.com/" in media_url.lower()
+            or re.search(r"\.mp4(?:$|[?#])", media_url, re.IGNORECASE)
+        ):
             candidates.append(media_url)
+        if tag.endswith("}content") and element.text:
+            candidates.append(element.text.strip())
 
+    seen = set()
     for url in candidates:
-        url = html.unescape(url).strip()
-        if url.startswith("https://") and ".mp4" in url.lower():
+        url = html.unescape(str(url)).replace(r"\/", "/").strip().strip("\"'()[]{}.,;")
+        if url.startswith("//"):
+            url = "https:" + url
+        if not url.startswith("https://"):
+            continue
+        low = url.lower()
+        # Telegram sendVideo به فایل ویدیویی مستقیم نیاز دارد؛ playlistهای HLS را ارسال نمی‌کنیم.
+        if ".m3u8" in low or "playlist" in low:
+            continue
+        is_mp4 = bool(re.search(r"\.mp4(?:$|[?#&])", low) or "format=mp4" in low)
+        is_x_video = "video.twimg.com/" in low
+        if (is_mp4 or is_x_video) and url not in seen:
+            seen.add(url)
             return url
     return ""
-
 
 def fetch_news_from_feed(feed_url):
     """دریافت پست‌های حساب X از یک نمونه RSSHub؛ بدون دانلود فایل عکس روی Render."""
