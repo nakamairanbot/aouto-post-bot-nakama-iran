@@ -905,6 +905,10 @@ def cloudflare_request(prompt):
                 ],
                 "temperature": 0.2,
                 "max_tokens": 2048,
+                # Gemma 4 may put all generated text in reasoning_content
+                # and leave message.content empty when thinking is enabled.
+                # Disable thinking so the bot receives usable final content.
+                "chat_template_kwargs": {"enable_thinking": False, "clear_thinking": True},
                 "stream": False,
             },
             timeout=120,
@@ -922,7 +926,8 @@ def cloudflare_request(prompt):
         except Exception:
             retry_payload = {"model": CLOUDFLARE_FALLBACK_MODEL, "messages": [
                 {"role": "system", "content": "Follow the user requested output format exactly. Return only the requested content; do not add markdown fences or unrelated fields."},
-                {"role": "user", "content": prompt}], "temperature": 0.2, "max_tokens": 2048, "stream": False}
+                {"role": "user", "content": prompt}], "temperature": 0.2, "max_tokens": 2048,
+                "chat_template_kwargs": {"enable_thinking": False, "clear_thinking": True}, "stream": False}
         response = requests.post(
             CLOUDFLARE_URL,
             headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}", "Content-Type": "application/json"},
