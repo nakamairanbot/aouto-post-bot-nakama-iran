@@ -2,8 +2,10 @@
 """ربات اخبار ناکاما ایران؛ دریافت خبر، ترجمه با Gemini یا SambaNova و بازبینی/انتشار."""
 
 import html
+import hashlib
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -477,7 +479,7 @@ NEWS_SOURCES = [
     {
         "key": "onepiece",
         "name": "وان‌پیس",
-        "account": "pewpiece",
+        "account": "TheWillOfMarco",
         "hashtags": "#اخبار_وان_پیس #وان_پیس #انیمه",
         "heading": "🏴‍☠️ اخبار روز وان‌پیس",
     },
@@ -1035,11 +1037,14 @@ def review_message_text(source, item, title, body):
     source_title = e(item.get("title", "پست منبع")[:160])
     published = parse_feed_date(item.get("published"))
     date_text = published.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y/%m/%d %H:%M") if published else "نامشخص"
+    source_link_line = ("🔗 لینک عمومی پیام در دسترس نیست؛ رسانه از پیام فورواردشده دریافت شده است"
+                        if item["link"].startswith("forwarded://")
+                        else f"🔗 <a href=\"{link}\">مشاهده پست اصلی</a>")
     return (
         f"📝 <b>بازبینی خبر | {e(source['name'])}</b>\n━━━━━━━━━━━━━━\n\n"
         f"✨ <b>{e(title)}</b>\n\n{e(body)}\n\n━━━━━━━━━━━━━━\n"
         f"🕒 زمان پست اصلی: {e(date_text)}\n"
-        f"🔗 <a href=\"{link}\">مشاهده پست اصلی</a>\n\n"
+        f"{source_link_line}\n\n"
         "✏️ برای اصلاح، دکمه «اصلاح متن» را بزنید و متن کامل جایگزین را ارسال کنید.\n"
         "✅ با تأیید، خبر فوراً منتشر می‌شود؛ بدون تأیید شما منتشر نخواهد شد."
     )
@@ -1139,15 +1144,6 @@ def parse_supported_post_url(post_url):
                 "canonical": f"https://www.instagram.com/{post_kind}/{shortcode}/",
                 "feed_path": "",
                 "name": "پست منتخب اینستاگرام"}
-    m = re.search(r"https?://(?:www\.)?(?:t\.me|telegram\.me)/(?:s/)?([A-Za-z0-9_]+)/?(\d+)?", value, re.I)
-    if m:
-        channel, post_id = m.group(1), m.group(2) or ""
-        if channel.lower() in ("share", "joinchat", "addstickers") or not post_id:
-            raise ValueError("لینک تلگرام باید لینک یک پست عمومی باشد؛ مثل https://t.me/channelname/123")
-        return {"platform": "telegram", "account": channel, "post_id": post_id,
-                "canonical": f"https://t.me/{channel}/{post_id}",
-                "feed_path": f"/telegram/channel/{channel}",
-                "name": f"پست تلگرام از @{channel}"}
     # YouTube watch, youtu.be, Shorts, Live and Embed URLs.
     youtube_patterns = [
         r"https?://(?:www\.|m\.)?youtube\.com/watch\?(?:[^#\s]*&)?v=([A-Za-z0-9_-]{11})",
@@ -1161,7 +1157,7 @@ def parse_supported_post_url(post_url):
             return {"platform": "youtube", "account": "YouTube", "post_id": video_id,
                     "canonical": f"https://www.youtube.com/watch?v={video_id}",
                     "feed_path": "", "name": "ویدئوی منتخب YouTube"}
-    raise ValueError("لینک پشتیبانی نمی‌شود. لینک یک پست عمومی از X، Instagram، Telegram یا YouTube بفرست.")
+    raise ValueError("لینک پشتیبانی نمی‌شود. از این بخش فقط لینک عمومی X، Instagram یا YouTube را بفرست؛ پیام تلگرام را با دکمه فوروارد دریافت می‌کنیم.")
 
 
 def process_direct_post(post_url, provider="gemini", review_chat_id=None):
@@ -1339,8 +1335,211 @@ def process_source(source, provider="gemini", review_chat_id=None):
         raise
 
 
+
+def translate_onepiece_fact(item, provider="gemini"):
+    """Turn one randomly selected source post into a concise, source-grounded One Piece fact."""
+    prompt = f"""
+تو نویسنده بخش «فکت وان‌پیس» کانال ناکاما ایران هستی.
+از اطلاعات همین پست، فقط در صورتی که یک نکته مشخص و قابل‌استناد درباره One Piece وجود دارد، یک فکت جذاب و مستقل بساز.
+عنوان منبع: {item.get('title', '')}
+متن منبع: {item.get('description', '')}
+
+قواعد:
+- خروجی باید یک فکت واقعی و مشخص درباره مانگا، انیمه، شخصیت‌ها، جهان داستان، تولید یا سازندگان One Piece باشد.
+- فقط از اطلاعات صریح منبع استفاده کن؛ هیچ جزئیات، عدد، تاریخ، رابطه، نقل‌قول یا پشت‌صحنه‌ای را حدس نزن.
+- متن را به فارسی طبیعی و روان بنویس؛ نام رسمی شخصیت‌ها و آثار را با املای انگلیسی حفظ کن.
+- تیتر کوتاه و کنجکاوی‌برانگیز باشد، اما گمراه‌کننده یا اغراق‌آمیز نباشد.
+- توضیح فکت حداقل دو جمله مرتبط باشد، اگر منبع به اندازه کافی اطلاعات دارد. در غیر این صورت فقط اطلاعات قطعی را بنویس.
+- اسپویلر مهم داستانی را در تیتر لو نده؛ اگر خود منبع حاوی اسپویلر مهم است، در ابتدای متن هشدار «⚠️ هشدار اسپویلر» بگذار.
+- فقط ۱ تا ۳ ایموجی مرتبط و طبیعی استفاده کن. هشتگ، منبع‌نویسی و مقدمه کلیشه‌ای ننویس.
+- اگر متن منبع فکت مشخص و قابل‌تأییدی درباره One Piece ندارد، دقیقاً NO_VERIFIED_NEWS برگردان.
+
+فقط JSON معتبر و بدون Markdown:
+{{"title":"تیتر فکت","summary":"توضیح فکت"}}
+""".strip()
+    if provider == "sambanova":
+        raw = sambanova_request(prompt)
+    elif provider == "cloudflare":
+        raw = cloudflare_request(prompt)
+    elif provider == "gemini":
+        if not GEMINI_KEY:
+            raise RuntimeError("GEMINI_KEY تنظیم نشده است.")
+        payload = {"contents": [{"parts": [{"text": prompt}]}],
+                   "generationConfig": {"temperature": 0.25, "maxOutputTokens": 1500,
+                                        "responseMimeType": "application/json"}}
+        raw = gemini_request(payload)
+    else:
+        raise ValueError("ارائه‌دهنده هوش مصنوعی ناشناخته است.")
+    parsed = _parse_news_json(raw)
+    if "NO_VERIFIED_NEWS" in raw or parsed is None:
+        return None
+    return parsed
+
+
+def process_onepiece_fact(provider="gemini", review_chat_id=None):
+    """Randomly select one unseen Pewpiece feed item (not necessarily today's/latest post)."""
+    source = _source_for_key("onepiece_fact")
+    items = fetch_source_news({"account": "pewpiece"}) or []
+    candidates = [item for item in items
+                  if item.get("link") and item.get("description")
+                  and not db_is_seen_or_pending(source["key"], item["link"])]
+    if not candidates:
+        return 0
+    random.shuffle(candidates)
+    review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
+    if not review_chat:
+        raise RuntimeError("برای دریافت فکت بازبینی، REVIEW_CHAT_ID یا ADMIN_USER_IDS باید تنظیم باشد.")
+
+    last_error = None
+    for item in candidates:
+        row_id = db_claim_news(source, item, review_chat)
+        if row_id is None:
+            continue
+        try:
+            translated = translate_onepiece_fact(item, provider=provider)
+            if translated is None:
+                db_set_pending_status(row_id, "rejected")
+                db_add_seen(source["key"], item)
+                last_error = "پست تصادفی انتخاب‌شده فکت قابل‌تأییدی نداشت."
+                continue
+            if not db_complete_claim(row_id, translated["title"], translated["summary"]):
+                raise RuntimeError("رزرو فکت پیش از تکمیل از دست رفت.")
+            review_text = review_message_text(source, item, translated["title"], translated["summary"])
+            keyboard = {"inline_keyboard": [
+                [{"text": "✅ تأیید و انتشار", "callback_data": f"approve_news:{row_id}"},
+                 {"text": "❌ رد فکت", "callback_data": f"reject_news:{row_id}"}],
+                [{"text": "✏️ اصلاح متن", "callback_data": f"edit_news:{row_id}"}],
+                [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
+            ]}
+            sent = tg("sendMessage", chat_id=review_chat, text=review_text,
+                      parse_mode="HTML", reply_markup=keyboard,
+                      link_preview_options={"is_disabled": True})
+            if not sent or not sent.get("ok"):
+                db_set_pending_status(row_id, "review_error")
+                raise RuntimeError("ارسال فکت برای بازبینی ناموفق بود.")
+            with db_connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE news_pending SET review_chat_id=%s, review_message_id=%s WHERE id=%s",
+                                (str(review_chat), sent["result"]["message_id"], row_id))
+                conn.commit()
+            print(f"[ONEPIECE FACT] selected random source item: {item['link']}", flush=True)
+            return 1
+        except AIQuotaError:
+            db_set_pending_status(row_id, "failed")
+            raise
+        except Exception:
+            try:
+                db_set_pending_status(row_id, "failed")
+            except Exception:
+                pass
+            raise
+    if last_error:
+        print(f"[ONEPIECE FACT] {last_error}", flush=True)
+    return 0
+
+
+def build_forwarded_telegram_item(message, sender_id):
+    """Extract text/caption and Telegram photo file_id from a message forwarded to the bot."""
+    text = (message.get("caption") or message.get("text") or "").strip()
+    if not text:
+        raise ValueError("پیام فورواردشده متن یا کپشن ندارد؛ لطفاً پیامی بفرست که توضیح متنی داشته باشد.")
+    photos = message.get("photo") or []
+    if not photos:
+        raise ValueError("در پیام فورواردشده عکسی پیدا نکردم. لطفاً پیام دارای عکس را فوروارد کن.")
+    photo_file_id = max(photos, key=lambda x: int(x.get("file_size", 0))).get("file_id")
+    if not photo_file_id:
+        raise ValueError("شناسه عکس از پیام فورواردشده دریافت نشد.")
+
+    origin = message.get("forward_origin") or {}
+    origin_chat = {}
+    origin_message_id = None
+    if origin.get("type") == "channel":
+        origin_chat = origin.get("chat") or {}
+        origin_message_id = origin.get("message_id")
+    elif origin.get("type") == "chat":
+        origin_chat = origin.get("sender_chat") or {}
+        origin_message_id = origin.get("message_id")
+    else:
+        # سازگاری با فیلدهای قدیمی Bot API
+        origin_chat = message.get("forward_from_chat") or {}
+        origin_message_id = message.get("forward_from_message_id")
+
+    username = (origin_chat.get("username") or "").strip()
+    chat_id = str(origin_chat.get("id", ""))
+    if username and origin_message_id:
+        permalink = f"https://t.me/{username}/{origin_message_id}"
+    elif chat_id.startswith("-100") and origin_message_id:
+        permalink = f"https://t.me/c/{chat_id[4:]}/{origin_message_id}"
+    else:
+        # لینک داخلی یکتا برای جلوگیری از پردازش دوباره پیام‌های بدون permalink عمومی
+        unique_photo = max(photos, key=lambda x: int(x.get("file_size", 0))).get("file_unique_id", "")
+        fingerprint = hashlib.sha256((text + "|" + unique_photo + "|" + str(origin_chat.get("title", ""))).encode("utf-8")).hexdigest()[:32]
+        permalink = f"forwarded://{fingerprint}"
+
+    first_line = next((line.strip() for line in text.splitlines() if line.strip()), "پیام منتخب تلگرام")
+    return {
+        "title": first_line[:300],
+        "description": text[:5000],
+        "link": permalink,
+        "published": datetime.now(timezone.utc).isoformat(),
+        "source": "Telegram Forward",
+        "image_urls": [photo_file_id],
+        "video_url": "",
+    }
+
+
+def process_forwarded_telegram(item, provider="gemini", review_chat_id=None):
+    source = _source_for_key("direct_telegram_forward")
+    review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
+    if not review_chat:
+        raise RuntimeError("برای دریافت پست بازبینی، REVIEW_CHAT_ID یا ADMIN_USER_IDS تنظیم نشده است.")
+    row_id = db_claim_news(source, item, review_chat)
+    if row_id is None:
+        return 0
+    try:
+        translated = translate_source_item(source, item, provider=provider)
+        if translated is None:
+            db_set_pending_status(row_id, "rejected")
+            db_add_seen(source["key"], item)
+            return 0
+        if not db_complete_claim(row_id, translated["title"], translated["summary"]):
+            raise RuntimeError("رزرو پیام فورواردشده پیش از تکمیل از دست رفت.")
+        review_text = review_message_text(source, item, translated["title"], translated["summary"])
+        keyboard = {"inline_keyboard": [
+            [{"text": "✅ تأیید و انتشار", "callback_data": f"approve_news:{row_id}"},
+             {"text": "❌ رد خبر", "callback_data": f"reject_news:{row_id}"}],
+            [{"text": "✏️ اصلاح متن", "callback_data": f"edit_news:{row_id}"}],
+            [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
+        ]}
+        sent = tg("sendMessage", chat_id=review_chat, text=review_text,
+                  parse_mode="HTML", reply_markup=keyboard,
+                  link_preview_options={"is_disabled": True})
+        if not sent or not sent.get("ok"):
+            db_set_pending_status(row_id, "review_error")
+            raise RuntimeError("ارسال پیام بازبینی ناموفق بود.")
+        with db_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE news_pending SET review_chat_id=%s, review_message_id=%s WHERE id=%s",
+                            (str(review_chat), sent["result"]["message_id"], row_id))
+            conn.commit()
+        return 1
+    except Exception:
+        try:
+            db_set_pending_status(row_id, "failed")
+        except Exception:
+            pass
+        raise
+
 def _source_for_key(source_key):
     source = next((x for x in NEWS_SOURCES if x["key"] == source_key), None)
+    if source_key == "onepiece_fact":
+        return {"key": "onepiece_fact", "name": "فکت وان‌پیس", "account": "pewpiece",
+                "hashtags": "#فکت_وان_پیس #وان_پیس #OnePiece",
+                "heading": "🏴‍☠️ فکت وان‌پیس"}
+    if source_key == "direct_telegram_forward":
+        return {"key": source_key, "name": "پیام فورواردشده تلگرام", "account": "Telegram",
+                "hashtags": "#ناکاما_ایران #انیمه #وان_پیس",
+                "heading": "📨 پست منتخب ناکاماایران"}
     if source is None and source_key.startswith("direct_"):
         account = source_key[len("direct_"):]
         source = {"key": source_key, "name": f"پست مستقیم از @{account}", "account": account,
@@ -1551,12 +1750,23 @@ def publish_quiz_poll(poll):
     return bool(result and result.get("ok"))
 
 
+def forwarded_ai_choice_keyboard():
+    return {"inline_keyboard": [
+        [{"text": "✨ Gemini (اصلی)", "callback_data": "forward_ai:gemini"}],
+        [{"text": "⚡ SambaNova", "callback_data": "forward_ai:sambanova"}],
+        [{"text": "☁️ Cloudflare AI", "callback_data": "forward_ai:cloudflare"}],
+        [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
+    ]}
+
+
 def home_keyboard():
     return {"inline_keyboard": [
         [{"text": "🏴‍☠️ اخبار وان‌پیس", "callback_data": "source:onepiece"}],
         [{"text": "🎌 اخبار انیمه", "callback_data": "source:anime"}],
         [{"text": "🎬 اخبار هالیوود", "callback_data": "source:hollywood"}],
+        [{"text": "🏴‍☠️ ساخت فکت تصادفی وان‌پیس", "callback_data": "onepiece_fact"}],
         [{"text": "🔗 پست با لینک منتخب", "callback_data": "direct_link"}],
+        [{"text": "📨 فوروارد پیام تلگرام", "callback_data": "forward_telegram"}],
         [{"text": "📊 ساخت نظرسنجی انیمه", "callback_data": "make_poll"}],
         [{"text": "📋 پست‌های منتشرنشده امروز", "callback_data": "today_pending"}],
     ]}
@@ -1608,6 +1818,8 @@ def handle_telegram_updates():
                         db_set_state(f"edit_pending_{sender_id}", "")
                         db_set_state(f"direct_link_wait_{sender_id}", "")
                         db_set_state(f"direct_link_value_{sender_id}", "")
+                        db_set_state(f"forward_telegram_wait_{sender_id}", "")
+                        db_set_state(f"forward_telegram_payload_{sender_id}", "")
                         tg("answerCallbackQuery", callback_query_id=callback_query["id"])
                         show_home(chat_id, msg)
                     elif data_value == "make_poll":
@@ -1663,11 +1875,62 @@ def handle_telegram_updates():
                     elif data_value == "today_pending":
                         tg("answerCallbackQuery", callback_query_id=callback_query["id"])
                         show_today_pending(chat_id)
+                    elif data_value == "onepiece_fact":
+                        tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="در حال انتخاب تصادفی یک پست برای ساخت فکت...")
+                        try:
+                            tg("sendMessage", chat_id=chat_id, text="🏴‍☠️ برای ساخت فکت تصادفی از پست‌های در دسترس @pewpiece آماده‌ام...")
+                            # انتخاب موتور پیش از پردازش؛ مثل سایر مسیرها
+                            tg("sendMessage", chat_id=chat_id, text="🤖 موتور هوش مصنوعی را انتخاب کن:",
+                               reply_markup={"inline_keyboard": [
+                                   [{"text": "✨ Gemini (اصلی)", "callback_data": "fact_ai:gemini"}],
+                                   [{"text": "⚡ SambaNova", "callback_data": "fact_ai:sambanova"}],
+                                   [{"text": "☁️ Cloudflare AI", "callback_data": "fact_ai:cloudflare"}],
+                                   [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
+                               ]})
+                        except Exception as ex:
+                            tg("sendMessage", chat_id=chat_id, text=f"❌ خطا: {str(ex)[:200]}", reply_markup=home_keyboard())
+                    elif data_value.startswith("fact_ai:"):
+                        provider = data_value.split(":", 1)[1]
+                        if provider not in ("gemini", "sambanova", "cloudflare"):
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="موتور نامعتبر است.", show_alert=True)
+                        else:
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text=f"در حال ساخت فکت با {provider}...")
+                            try:
+                                count = process_onepiece_fact(provider=provider, review_chat_id=chat_id)
+                                tg("sendMessage", chat_id=chat_id,
+                                   text="📝 فکت برای بازبینی آماده شد." if count else "ℹ️ فکت تازه و قابل‌تأییدی پیدا نشد؛ دوباره بعداً امتحان کن.",
+                                   reply_markup=home_keyboard())
+                            except Exception as ex:
+                                print(f"[ONEPIECE FACT ERROR] {provider}: {ex}", flush=True)
+                                tg("sendMessage", chat_id=chat_id, text=f"❌ ساخت فکت ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
+                    elif data_value == "forward_telegram":
+                        db_set_state(f"forward_telegram_wait_{sender_id}", "1")
+                        db_set_state(f"forward_telegram_payload_{sender_id}", "")
+                        tg("answerCallbackQuery", callback_query_id=callback_query["id"])
+                        tg("sendMessage", chat_id=chat_id,
+                           text="📨 حالا خودِ پیام تلگرام را با گزینه Forward برای ربات بفرست؛ نه لینک پیام.\n\nپیام باید حداقل یک عکس و متن یا کپشن داشته باشد. ربات عکس اصلی را نگه می‌دارد و متن را برای ساخت پست آماده می‌کند.",
+                           reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
+                    elif data_value.startswith("forward_ai:"):
+                        provider = data_value.split(":", 1)[1]
+                        raw_item = db_get_state(f"forward_telegram_payload_{sender_id}", "")
+                        if provider not in ("gemini", "sambanova", "cloudflare") or not raw_item:
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="پیام فورواردشده پیدا نشد؛ دوباره از پنل شروع کن.", show_alert=True)
+                        else:
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text=f"در حال پردازش با {provider}...")
+                            db_set_state(f"forward_telegram_payload_{sender_id}", "")
+                            try:
+                                count = process_forwarded_telegram(json.loads(raw_item), provider=provider, review_chat_id=chat_id)
+                                tg("sendMessage", chat_id=chat_id,
+                                   text="📝 پست همراه عکس برای بازبینی آماده شد." if count else "ℹ️ این پیام قبلاً پردازش شده یا متن قابل‌استفاده‌ای نداشت.",
+                                   reply_markup=home_keyboard())
+                            except Exception as ex:
+                                print(f"[FORWARDED TELEGRAM ERROR] {provider}: {ex}", flush=True)
+                                tg("sendMessage", chat_id=chat_id, text=f"❌ پردازش پیام ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
                     elif data_value == "direct_link":
                         db_set_state(f"direct_link_wait_{sender_id}", "1")
                         tg("answerCallbackQuery", callback_query_id=callback_query["id"])
                         tg("sendMessage", chat_id=chat_id,
-                           text="🔗 لینک یک پست عمومی از X (Twitter)، Instagram، Telegram یا YouTube را بفرست.\nمثال: لینک توییت، پست/ریل اینستاگرام، پیام کانال تلگرام یا ویدئوی YouTube.",
+                           text="🔗 لینک یک پست عمومی از X (Twitter)، Instagram یا YouTube را بفرست.\nبرای پیام‌های تلگرام از دکمه جداگانه «فوروارد پیام تلگرام» استفاده کن.",
                            reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
                     elif data_value.startswith("direct_ai:"):
                         provider = data_value.split(":", 1)[1]
@@ -1742,7 +2005,24 @@ def handle_telegram_updates():
                 if text_value.startswith("/start"):
                     db_set_state(f"direct_link_wait_{sender_id}", "")
                     db_set_state(f"direct_link_value_{sender_id}", "")
+                    db_set_state(f"forward_telegram_wait_{sender_id}", "")
+                    db_set_state(f"forward_telegram_payload_{sender_id}", "")
                     show_home(chat_id)
+                    continue
+
+                # دریافت پیام فورواردشده تلگرام؛ متن/کپشن و file_id عکس نگه داشته می‌شود.
+                if db_get_state(f"forward_telegram_wait_{sender_id}", "") == "1":
+                    try:
+                        forwarded_item = build_forwarded_telegram_item(message, sender_id)
+                        db_set_state(f"forward_telegram_wait_{sender_id}", "")
+                        db_set_state(f"forward_telegram_payload_{sender_id}", json.dumps(forwarded_item, ensure_ascii=False))
+                        tg("sendMessage", chat_id=chat_id,
+                           text="✅ پیام و عکس دریافت شد. با کدام هوش مصنوعی متن پست را بسازم؟",
+                           reply_markup=forwarded_ai_choice_keyboard())
+                    except Exception as ex:
+                        tg("sendMessage", chat_id=chat_id,
+                           text=f"⚠️ {str(ex)}\nدوباره یک پیام تلگرامی دارای عکس و متن را فوروارد کن.",
+                           reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
                     continue
 
                 # دریافت لینک منتخب؛ پس از دریافت، انتخاب موتور هوش مصنوعی نمایش داده می‌شود.
