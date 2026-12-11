@@ -1377,15 +1377,28 @@ def translate_onepiece_fact(item, provider="gemini"):
 
 
 def process_onepiece_fact(provider="gemini", review_chat_id=None):
-    """Randomly select one unseen Pewpiece feed item (not necessarily today's/latest post)."""
+    """Choose a random publication date from available unseen Pewpiece posts, then a random post on that date."""
     source = _source_for_key("onepiece_fact")
     items = fetch_source_news({"account": "pewpiece"}) or []
-    candidates = [item for item in items
-                  if item.get("link") and item.get("description")
-                  and not db_is_seen_or_pending(source["key"], item["link"])]
-    if not candidates:
+    candidates_by_date = {}
+    for item in items:
+        if (not item.get("link") or not item.get("description")
+                or db_is_seen_or_pending(source["key"], item["link"])):
+            continue
+        published = parse_feed_date(item.get("published"))
+        if not published:
+            continue
+        # تاریخ بر اساس منطقه زمانی کانال (تهران) انتخاب می‌شود.
+        date_key = published.astimezone(ZoneInfo(TIMEZONE)).date().isoformat()
+        candidates_by_date.setdefault(date_key, []).append(item)
+    if not candidates_by_date:
+        print("[ONEPIECE FACT] no unseen dated Pewpiece posts available in the fetched feed", flush=True)
         return 0
+
+    selected_date = random.choice(list(candidates_by_date.keys()))
+    candidates = candidates_by_date[selected_date]
     random.shuffle(candidates)
+    print(f"[ONEPIECE FACT] randomly selected date: {selected_date} ({len(candidates)} unseen post(s))", flush=True)
     review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
     if not review_chat:
         raise RuntimeError("برای دریافت فکت بازبینی، REVIEW_CHAT_ID یا ADMIN_USER_IDS باید تنظیم باشد.")
@@ -1422,7 +1435,7 @@ def process_onepiece_fact(provider="gemini", review_chat_id=None):
                     cur.execute("UPDATE news_pending SET review_chat_id=%s, review_message_id=%s WHERE id=%s",
                                 (str(review_chat), sent["result"]["message_id"], row_id))
                 conn.commit()
-            print(f"[ONEPIECE FACT] selected random source item: {item['link']}", flush=True)
+            print(f"[ONEPIECE FACT] selected post from {selected_date}: {item['link']}", flush=True)
             return 1
         except AIQuotaError:
             db_set_pending_status(row_id, "failed")
