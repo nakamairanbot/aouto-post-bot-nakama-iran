@@ -1470,7 +1470,27 @@ def process_onepiece_fact(provider="gemini", review_chat_id=None):
             except Exception as feed_error:
                 print(f"[ONEPIECE FACT] FxEmbed RSS failed: {feed_error}", flush=True)
         if not items:
-            print("[ONEPIECE FACT] FxEmbed unavailable/empty; trying RSSHub fallback", flush=True)
+            # Public Nitter-compatible instances are independent of FxEmbed/RSSHub.
+            # Their availability can change, so try each one and continue on failure.
+            print("[ONEPIECE FACT] FxEmbed unavailable/empty; trying Nitter mirrors", flush=True)
+            nitter_feeds = (
+                "https://nitter.mie.foundation/pewpiece/rss",
+                "https://nitter.netbub.com/pewpiece/rss",
+            )
+            for feed_url in nitter_feeds:
+                try:
+                    mirror_items = fetch_news_from_feed(feed_url) or []
+                    # Reject HTML challenge/error pages parsed as empty or malformed feeds.
+                    mirror_items = [x for x in mirror_items if x.get("link") and x.get("description")]
+                    if mirror_items:
+                        items = mirror_items
+                        print(f"[ONEPIECE FACT] Nitter mirror returned {len(items)} Pewpiece post(s): {feed_url}", flush=True)
+                        break
+                except Exception as mirror_error:
+                    print(f"[ONEPIECE FACT] Nitter mirror failed ({feed_url}): {mirror_error}", flush=True)
+
+        if not items:
+            print("[ONEPIECE FACT] Nitter mirrors unavailable/empty; trying RSSHub fallback", flush=True)
             items = fetch_source_news(
                 {"account": "pewpiece"},
                 route_params="count=100&includeReplies=0&includeRts=0",
