@@ -486,7 +486,7 @@ NEWS_SOURCES = [
     {
         "key": "anime",
         "name": "انیمه",
-        "account": "Crunchyroll",
+        "account": "animecorner_ac",
         "hashtags": "#اخبار_انیمه #انیمه",
         "heading": "🎌 اخبار انیمه",
     },
