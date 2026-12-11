@@ -725,10 +725,13 @@ def db_set_state(key, value):
         conn.commit()
 
 
-def fetch_source_news(source):
+def fetch_source_news(source, route_params=None):
     global X_ACCOUNT, X_FEED_PATH
     X_ACCOUNT = source["account"]
-    X_FEED_PATH = f"/twitter/user/{X_ACCOUNT}/exclude_replies"
+    # امکان تنظیم پارامترهای اختصاصی RSSHub برای مسیرهایی مثل آرشیو گسترده‌تر.
+    # مقدار پیش‌فرض سایر دسته‌ها بدون تغییر باقی می‌ماند.
+    route = route_params or "exclude_replies"
+    X_FEED_PATH = f"/twitter/user/{X_ACCOUNT}/{route}"
     all_items = []
     for instance in RSSHUB_INSTANCES:
         url = instance.rstrip("/") + X_FEED_PATH
@@ -1384,7 +1387,14 @@ def translate_onepiece_fact(item, provider="gemini"):
 def process_onepiece_fact(provider="gemini", review_chat_id=None):
     """Choose a random publication date from available unseen Pewpiece posts, then a random post on that date."""
     source = _source_for_key("onepiece_fact")
-    items = fetch_source_news({"account": "pewpiece"}) or []
+    # برای فکت، به‌جای پیش‌فرض ۵ تا ۲۰ پست، از RSSHub می‌خواهیم تا ۱۰۰
+    # پست اخیر حساب را برگرداند. این دامنه فقط مخصوص فکت است و دسته‌های خبری
+    # دیگر را تغییر نمی‌دهد.
+    items = fetch_source_news(
+        {"account": "pewpiece"},
+        route_params="count=100&includeReplies=0&includeRts=0",
+    ) or []
+    print(f"[ONEPIECE FACT] fetched {len(items)} Pewpiece post(s) for random-date selection", flush=True)
     candidates_by_date = {}
     for item in items:
         if (not item.get("link") or not item.get("description")
