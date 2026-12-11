@@ -1390,10 +1390,23 @@ def process_onepiece_fact(provider="gemini", review_chat_id=None):
     # برای فکت، به‌جای پیش‌فرض ۵ تا ۲۰ پست، از RSSHub می‌خواهیم تا ۱۰۰
     # پست اخیر حساب را برگرداند. این دامنه فقط مخصوص فکت است و دسته‌های خبری
     # دیگر را تغییر نمی‌دهد.
-    items = fetch_source_news(
-        {"account": "pewpiece"},
-        route_params="count=100&includeReplies=0&includeRts=0",
-    ) or []
+    # منبع جایگزین مستقل از RSSHub: فید پروفایل FxTwitter/FxEmbed.
+    # این فید برای دریافت پست‌های عمومی حساب استفاده می‌شود؛ اگر در دسترس نبود،
+    # مسیر RSSHub با تعداد درخواستی ۱۰۰ پست به‌عنوان fallback امتحان می‌شود.
+    global X_ACCOUNT
+    previous_account = X_ACCOUNT
+    X_ACCOUNT = "pewpiece"
+    fxtwitter_feed = "https://fxtwitter.com/pewpiece/feed.xml"
+    items = fetch_news_from_feed(fxtwitter_feed) or []
+    if items:
+        print(f"[ONEPIECE FACT] FxTwitter feed returned {len(items)} Pewpiece post(s)", flush=True)
+    else:
+        print("[ONEPIECE FACT] FxTwitter unavailable/empty; trying RSSHub fallback", flush=True)
+        items = fetch_source_news(
+            {"account": "pewpiece"},
+            route_params="count=100&includeReplies=0&includeRts=0",
+        ) or []
+    X_ACCOUNT = previous_account
     print(f"[ONEPIECE FACT] fetched {len(items)} Pewpiece post(s) for random-date selection", flush=True)
     candidates_by_date = {}
     for item in items:
