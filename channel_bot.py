@@ -173,6 +173,65 @@ def send_news_with_images(caption, image_urls, fallback_text, followup_text, vid
     return send_text(fallback_text)
 
 
+def send_forwarded_telegram_media(media_items, caption, fallback_text, followup_text):
+    """Publish forwarded Telegram media by file_id, preserving photos, videos and GIFs."""
+    media_items = media_items or []
+    if not media_items:
+        return send_text(fallback_text)
+
+    full_caption = f"{caption}\n\n{followup_text}".strip()
+    caption_to_send = full_caption if len(full_caption) <= 1024 else caption[:1024]
+    send_followup = len(full_caption) > 1024
+    first_caption_used = False
+    last_result = None
+
+    # Telegram animations (GIFs) cannot be members of sendMediaGroup.
+    # Photo/video albums can be grouped, in batches of up to 10.
+    groupable = [m for m in media_items if m.get("type") in ("photo", "video")]
+    animations = [m for m in media_items if m.get("type") == "animation"]
+    if len(groupable) + len(animations) != len(media_items):
+        return send_text(fallback_text)
+
+    for start in range(0, len(groupable), 10):
+        batch = groupable[start:start + 10]
+        if len(batch) == 1:
+            item = batch[0]
+            method = "sendPhoto" if item["type"] == "photo" else "sendVideo"
+            payload = {"chat_id": CHANNEL, "caption": caption_to_send if not first_caption_used else "",
+                       "parse_mode": "HTML"}
+            payload["photo" if item["type"] == "photo" else "video"] = item["file_id"]
+            if item["type"] == "video":
+                payload["supports_streaming"] = True
+            last_result = tg(method, **payload)
+        else:
+            album = []
+            for item in batch:
+                entry = {"type": item["type"], "media": item["file_id"]}
+                if not first_caption_used and not album:
+                    entry["caption"] = caption_to_send
+                    entry["parse_mode"] = "HTML"
+                album.append(entry)
+            last_result = tg("sendMediaGroup", chat_id=CHANNEL, media=album)
+        if not last_result or not last_result.get("ok"):
+            return last_result
+        first_caption_used = True
+
+    for item in animations:
+        payload = {"chat_id": CHANNEL, "animation": item["file_id"],
+                   "caption": caption_to_send if not first_caption_used else "",
+                   "parse_mode": "HTML"}
+        last_result = tg("sendAnimation", **payload)
+        if not last_result or not last_result.get("ok"):
+            return last_result
+        first_caption_used = True
+
+    if send_followup:
+        followup_result = send_text(followup_text)
+        if not followup_result or not followup_result.get("ok"):
+            print("[هشدار] رسانه ارسال شد اما پاورقی ارسال نشد.", flush=True)
+    return last_result or send_text(fallback_text)
+
+
 def footer(tag):
     return (
         "\n\n➖➖➖➖➖➖\n"
@@ -1590,27 +1649,40 @@ def process_onepiece_fact(provider="gemini", review_chat_id=None):
 
 
 def build_forwarded_telegram_item(message, sender_id):
-    """Extract text/caption and Telegram photo file_id from a message forwarded to the bot."""
+    """Extract caption and every supported Telegram photo/video/GIF media item."""
     text = (message.get("caption") or message.get("text") or "").strip()
     if not text:
-        raise ValueError("پیام فورواردشده متن یا کپشن ندارد؛ لطفاً پیامی بفرست که توضیح متنی داشته باشد.")
-    # Telegram sends each item of an album as a separate update. The polling
-    # loop combines those updates into _album_photo_sets before this function.
-    photo_sets = message.get("_album_photo_sets") or [message.get("photo") or []]
-    photo_file_ids = []
-    unique_photo_ids = []
-    for photo_set in photo_sets:
-        if not photo_set:
+        raise ValueError("پیام فورواردشده متن یا کپشن ندارد؛ لطفاً پیام دارای کپشن یا متن را فوروارد کن.")
+
+    media_items = list(message.get("_album_media_items") or [])
+    if not media_items:
+        if message.get("photo"):
+            media_items.append({"type": "photo", "sizes": message["photo"]})
+        elif message.get("video"):
+            media_items.append({"type": "video", "file": message["video"]})
+        elif message.get("animation"):
+            media_items.append({"type": "animation", "file": message["animation"]})
+        elif message.get("document") and str(message["document"].get("mime_type", "")).startswith("video/"):
+            media_items.append({"type": "animation", "file": message["document"]})
+
+    normalized_media = []
+    unique_media_ids = []
+    for media in media_items:
+        media_type = media.get("type")
+        if media_type == "photo":
+            sizes = media.get("sizes") or []
+            if not sizes:
+                continue
+            best = max(sizes, key=lambda x: int(x.get("file_size", 0)))
+        else:
+            best = media.get("file") or {}
+        file_id = best.get("file_id")
+        if not file_id or file_id in unique_media_ids:
             continue
-        best_photo = max(photo_set, key=lambda x: int(x.get("file_size", 0)))
-        file_id = best_photo.get("file_id")
-        if file_id and file_id not in photo_file_ids:
-            photo_file_ids.append(file_id)
-        unique_id = best_photo.get("file_unique_id")
-        if unique_id:
-            unique_photo_ids.append(unique_id)
-    if not photo_file_ids:
-        raise ValueError("در پیام فورواردشده عکسی پیدا نکردم. لطفاً پیام دارای عکس را فوروارد کن.")
+        unique_media_ids.append(file_id)
+        normalized_media.append({"type": media_type, "file_id": file_id})
+    if not normalized_media:
+        raise ValueError("این پیام عکس، ویدیو یا GIF قابل‌قبولی ندارد. لطفاً رسانه را همراه کپشن فوروارد کن.")
 
     origin = message.get("forward_origin") or {}
     origin_chat = {}
@@ -1634,7 +1706,7 @@ def build_forwarded_telegram_item(message, sender_id):
         permalink = f"https://t.me/c/{chat_id[4:]}/{origin_message_id}"
     else:
         # لینک داخلی یکتا برای جلوگیری از پردازش دوباره پیام‌های بدون permalink عمومی
-        fingerprint = hashlib.sha256((text + "|" + "|".join(unique_photo_ids) + "|" + str(origin_chat.get("title", ""))).encode("utf-8")).hexdigest()[:32]
+        fingerprint = hashlib.sha256((text + "|" + "|".join(unique_media_ids) + "|" + str(origin_chat.get("title", ""))).encode("utf-8")).hexdigest()[:32]
         permalink = f"forwarded://{fingerprint}"
 
     first_line = next((line.strip() for line in text.splitlines() if line.strip()), "پیام منتخب تلگرام")
@@ -1644,7 +1716,8 @@ def build_forwarded_telegram_item(message, sender_id):
         "link": permalink,
         "published": datetime.now(timezone.utc).isoformat(),
         "source": "Telegram Forward",
-        "image_urls": photo_file_ids[:10],
+        # Keep typed Telegram file_ids in the existing JSONB media column.
+        "image_urls": normalized_media,
         "video_url": "",
     }
 
@@ -1739,10 +1812,15 @@ def publish_pending_news(row_id, callback_query=None, corrected_body=None):
     db_set_pending_status(row_id, "publishing")
     caption = f"{source['heading']}\n━━━━━━━━━━━━━━\n\n✨ <b>{e(title)}</b>\n\n{e(body)}\n\n━━━━━━━━━━━━━━"
     followup = footer(source["hashtags"])
-    result = send_news_with_images(
-        caption, image_urls or [], caption + "\n\n" + followup, followup,
-        video_url=video_url or "",
-    )
+    if source_key == "direct_telegram_forward" and image_urls and isinstance(image_urls[0], dict):
+        result = send_forwarded_telegram_media(
+            image_urls, caption, caption + "\n\n" + followup, followup
+        )
+    else:
+        result = send_news_with_images(
+            caption, image_urls or [], caption + "\n\n" + followup, followup,
+            video_url=video_url or "",
+        )
     if result and result.get("ok"):
         db_set_pending_status(row_id, "published")
         db_add_seen(source_key, {"link": post_url, "published": None})
@@ -1963,15 +2041,13 @@ def handle_telegram_updates():
             if not data.get("ok"):
                 time.sleep(5)
                 continue
-            # Merge Telegram media-group updates into one synthetic message.
-            # Without this, Telegram's album (2-10 photos) is handled as
-            # independent updates and only its first photo reaches the post.
+            # Merge Telegram photo/video albums into one synthetic message.
             raw_updates = data.get("result", [])
             album_groups = {}
             for candidate in raw_updates:
                 candidate_message = candidate.get("message") or {}
                 group_id = candidate_message.get("media_group_id")
-                if group_id and candidate_message.get("photo"):
+                if group_id and (candidate_message.get("photo") or candidate_message.get("video")):
                     group_key = (str(candidate_message.get("chat", {}).get("id", "")),
                                  str(candidate_message.get("from", {}).get("id", "")), str(group_id))
                     album_groups.setdefault(group_key, []).append(candidate)
@@ -1980,7 +2056,7 @@ def handle_telegram_updates():
             for candidate in raw_updates:
                 candidate_message = candidate.get("message") or {}
                 group_id = candidate_message.get("media_group_id")
-                if not group_id or not candidate_message.get("photo"):
+                if not group_id or not (candidate_message.get("photo") or candidate_message.get("video")):
                     normalized_updates.append(candidate)
                     continue
                 group_key = (str(candidate_message.get("chat", {}).get("id", "")),
@@ -1990,15 +2066,18 @@ def handle_telegram_updates():
                 consumed_album_updates.add(group_key)
                 album_updates = album_groups.get(group_key, [candidate])
                 merged = dict(candidate_message)
-                merged["_album_photo_sets"] = [u.get("message", {}).get("photo", []) for u in album_updates]
-                # Album caption may be attached to any one of its messages.
-                if not (merged.get("caption") or merged.get("text")):
-                    for album_update in album_updates:
-                        album_message = album_update.get("message", {})
+                album_media = []
+                for album_update in album_updates:
+                    album_message = album_update.get("message", {})
+                    if album_message.get("photo"):
+                        album_media.append({"type": "photo", "sizes": album_message["photo"]})
+                    elif album_message.get("video"):
+                        album_media.append({"type": "video", "file": album_message["video"]})
+                    if not (merged.get("caption") or merged.get("text")):
                         album_caption = album_message.get("caption") or album_message.get("text")
                         if album_caption:
                             merged["caption"] = album_caption
-                            break
+                merged["_album_media_items"] = album_media
                 combined_update = dict(candidate)
                 combined_update["message"] = merged
                 normalized_updates.append(combined_update)
@@ -2109,7 +2188,7 @@ def handle_telegram_updates():
                         db_set_state(f"forward_telegram_payload_{sender_id}", "")
                         tg("answerCallbackQuery", callback_query_id=callback_query["id"])
                         tg("sendMessage", chat_id=chat_id,
-                           text="📨 حالا خودِ پیام تلگرام را با گزینه Forward برای ربات بفرست؛ نه لینک پیام.\n\nپیام باید حداقل یک عکس و متن یا کپشن داشته باشد. ربات عکس اصلی را نگه می‌دارد و متن را برای ساخت پست آماده می‌کند.",
+                           text="📨 حالا خودِ پیام تلگرام را با گزینه Forward برای ربات بفرست؛ نه لینک پیام.\n\nپیام می‌تواند عکس، ویدیو یا GIF (حتی آلبوم چندرسانه‌ای) همراه متن یا کپشن داشته باشد. رسانه‌های اصلی حفظ می‌شوند و متن برای ساخت پست آماده می‌شود.",
                            reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
                     elif data_value.startswith("forward_ai:"):
                         provider = data_value.split(":", 1)[1]
@@ -2218,11 +2297,11 @@ def handle_telegram_updates():
                         db_set_state(f"forward_telegram_wait_{sender_id}", "")
                         db_set_state(f"forward_telegram_payload_{sender_id}", json.dumps(forwarded_item, ensure_ascii=False))
                         tg("sendMessage", chat_id=chat_id,
-                           text="✅ پیام و عکس دریافت شد. با کدام هوش مصنوعی متن پست را بسازم؟",
+                           text="✅ پیام و رسانه دریافت شد. با کدام هوش مصنوعی متن پست را بسازم؟",
                            reply_markup=forwarded_ai_choice_keyboard())
                     except Exception as ex:
                         tg("sendMessage", chat_id=chat_id,
-                           text=f"⚠️ {str(ex)}\nدوباره یک پیام تلگرامی دارای عکس و متن را فوروارد کن.",
+                           text=f"⚠️ {str(ex)}\nدوباره یک پیام تلگرامی دارای عکس، ویدیو یا GIF و متن/کپشن را فوروارد کن.",
                            reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
                     continue
 
