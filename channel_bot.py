@@ -35,6 +35,9 @@ SAMBANOVA_MODEL = os.environ.get("SAMBANOVA_MODEL", "gemma-4-31B-it").strip()
 SAMBANOVA_URL = "https://api.sambanova.ai/v1/chat/completions"
 CLOUDFLARE_API_TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
 CLOUDFLARE_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+# منبع جایگزین مستقل برای دریافت پست‌های عمومی X؛ اختیاری و فقط در صورت تنظیم کلید فعال می‌شود.
+TWITTERAPI_IO_API_KEY = os.environ.get("TWITTERAPI_IO_API_KEY", "").strip()
+TWITTERAPI_IO_BASE = "https://api.twitterapi.io"
 CLOUDFLARE_MODEL = os.environ.get("CLOUDFLARE_MODEL", "@cf/google/gemma-4-26b-a4b-it").strip()
 CLOUDFLARE_FALLBACK_MODEL = "@cf/google/gemma-4-26b-a4b-it"
 CLOUDFLARE_URL = (
@@ -804,6 +807,80 @@ def db_set_state(key, value):
         conn.commit()
 
 
+def fetch_news_from_twitterapi_io(account):
+    """دریافت تایم‌لاین عمومی X از TwitterAPI.io؛ فقط به‌عنوان fallback مستقل RSSHub."""
+    if not TWITTERAPI_IO_API_KEY:
+        print("[TwitterAPI.io] کلید TWITTERAPI_IO_API_KEY تنظیم نشده؛ fallback غیرفعال است.", flush=True)
+        return None
+
+    try:
+        response = requests.get(
+            f"{TWITTERAPI_IO_BASE}/twitter/user/last_tweets",
+            headers={"X-API-Key": TWITTERAPI_IO_API_KEY, "Accept": "application/json"},
+            params={"userName": account, "includeReplies": "false"},
+            timeout=(10, 35),
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if payload.get("status") == "error":
+            raise RuntimeError(payload.get("msg") or "API returned status=error")
+
+        data = payload.get("data") or {}
+        tweets = data.get("tweets") or []
+        now = datetime.now(timezone.utc)
+        results = []
+        for tweet in tweets[:100]:
+            text = (tweet.get("text") or "").strip()
+            created = parse_feed_date(tweet.get("createdAt") or tweet.get("created_at"))
+            tweet_id = str(tweet.get("id") or "").strip()
+            if not text or not created or not tweet_id or created > now + timedelta(minutes=10):
+                continue
+
+            url = tweet.get("url") or tweet.get("twitterUrl") or f"https://x.com/{account}/status/{tweet_id}"
+            media_items = []
+            for container in (tweet.get("extendedEntities"), tweet.get("entities")):
+                if isinstance(container, dict):
+                    media_items.extend(container.get("media") or [])
+            image_urls, video_url = [], ""
+            for media in media_items:
+                if not isinstance(media, dict):
+                    continue
+                media_type = (media.get("type") or "").lower()
+                image_url = media.get("media_url_https") or media.get("media_url") or media.get("url")
+                if media_type in ("photo", "image") and image_url:
+                    image_urls.append(image_url)
+                if media_type in ("video", "animated_gif"):
+                    variants = (media.get("video_info") or {}).get("variants") or []
+                    mp4s = [v for v in variants if v.get("content_type") == "video/mp4" and v.get("url")]
+                    if mp4s:
+                        video_url = max(mp4s, key=lambda v: v.get("bitrate", 0)).get("url", "")
+
+            description = clean_html(text)
+            if len(description) < 25:
+                continue
+            results.append({
+                "title": description[:500],
+                "description": description[:3000],
+                "link": url,
+                "published": created.isoformat(),
+                "source": "X @" + account,
+                "image_urls": list(dict.fromkeys(image_urls))[:10],
+                "video_url": video_url,
+            })
+
+        results.sort(key=lambda item: item["published"], reverse=True)
+        print(
+            f"[TwitterAPI.io] @{account} -> {len(results)} پست قابل‌استفاده؛ "
+            f"{sum(len(x.get('image_urls', [])) for x in results)} تصویر و "
+            f"{sum(bool(x.get('video_url')) for x in results)} ویدیو.",
+            flush=True,
+        )
+        return results
+    except Exception as ex:
+        print(f"[خطای TwitterAPI.io] @{account}: {ex}", flush=True)
+        return None
+
+
 def fetch_source_news(source, route_params=None):
     global X_ACCOUNT, X_FEED_PATH
     X_ACCOUNT = source["account"]
@@ -835,6 +912,14 @@ def fetch_source_news(source, route_params=None):
     if all_items is None:
         print(
             f"[X/RSSHub] دریافت فید @{X_ACCOUNT} با مسیر معمولی و جایگزین ناموفق بود؛ "
+            "fallback مستقل TwitterAPI.io بررسی می‌شود.",
+            flush=True,
+        )
+        all_items = fetch_news_from_twitterapi_io(X_ACCOUNT)
+
+    if all_items is None:
+        print(
+            f"[X] دریافت پست‌های @{X_ACCOUNT} از RSSHub و TwitterAPI.io ناموفق بود؛ "
             "هیچ خبری برای پردازش وجود ندارد.",
             flush=True,
         )
