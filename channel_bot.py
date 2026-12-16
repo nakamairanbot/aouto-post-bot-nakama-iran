@@ -9,6 +9,7 @@ import random
 import re
 import threading
 import time
+import tempfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -144,6 +145,71 @@ def send_photo(url, caption=""):
     )
 
 
+def send_video_by_upload(video_url, caption=""):
+    """ویدیو را خود ربات دانلود و به‌صورت multipart برای تلگرام آپلود می‌کند.
+
+    این روش وابستگی به دسترسی سرورهای تلگرام به CDN منبع را حذف می‌کند.
+    سقف محافظه‌کارانه ۴۹ مگابایت برای محدودیت آپلود Bot API در نظر گرفته شده.
+    """
+    max_bytes = 49 * 1024 * 1024
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+        "Accept": "video/mp4,video/*;q=0.9,*/*;q=0.8",
+        "Referer": "https://x.com/",
+    }
+    try:
+        with requests.get(video_url, headers=headers, stream=True, timeout=(20, 90), allow_redirects=True) as response:
+            response.raise_for_status()
+            content_type = (response.headers.get("Content-Type") or "").lower()
+            if "text/html" in content_type or "application/json" in content_type:
+                raise ValueError(f"آدرس به‌جای فایل ویدیو، {content_type} برگرداند")
+            content_length = response.headers.get("Content-Length")
+            if content_length and int(content_length) > max_bytes:
+                raise ValueError(f"حجم ویدیو بیشتر از سقف امن ۴۹ مگابایت است ({content_length} bytes)")
+
+            with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b") as video_file:
+                downloaded = 0
+                first_chunk = b""
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    if not chunk:
+                        continue
+                    if not first_chunk:
+                        first_chunk = chunk[:32]
+                    downloaded += len(chunk)
+                    if downloaded > max_bytes:
+                        raise ValueError("حجم ویدیو از سقف امن ۴۹ مگابایت بیشتر شد")
+                    video_file.write(chunk)
+
+                # MP4 معمولاً با ftyp در ابتدای فایل شناخته می‌شود؛ بعضی CDNها چند بایت ابتدایی دارند.
+                if downloaded < 1024 or (b"ftyp" not in first_chunk and "video" not in content_type and "octet-stream" not in content_type):
+                    raise ValueError("پاسخ دریافتی فایل ویدیویی معتبر به نظر نمی‌رسد")
+
+                video_file.seek(0)
+                upload_response = requests.post(
+                    f"{API}/sendVideo",
+                    data={
+                        "chat_id": CHANNEL,
+                        "caption": trim_telegram_text(caption, 1024),
+                        "supports_streaming": "true",
+                    },
+                    files={"video": ("nakama_video.mp4", video_file, "video/mp4")},
+                    timeout=(30, 180),
+                )
+                try:
+                    result = upload_response.json()
+                except ValueError:
+                    print(f"[خطای تلگرام] پاسخ نامعتبر sendVideo upload: HTTP {upload_response.status_code}", flush=True)
+                    return None
+                if not result.get("ok"):
+                    print(f"[خطای تلگرام] sendVideo upload: {result.get('description', 'خطای نامشخص')}", flush=True)
+                    return result
+                print(f"[VIDEO] ویدیو با موفقیت دانلود و آپلود شد ({downloaded / (1024 * 1024):.1f} MB).", flush=True)
+                return result
+    except Exception as ex:
+        print(f"[خطای دریافت ویدیو] دانلود/آپلود ناموفق بود: {ex}", flush=True)
+        return None
+
+
 def send_news_with_images(caption, image_urls, fallback_text, followup_text="", video_url=""):
     """خبر را فقط در یک پیام تلگرامی منتشر می‌کند؛ کپشن رسانه حداکثر ۱۰۲۴ نویسه."""
     image_urls = list(dict.fromkeys(image_urls or []))[:10]
@@ -152,10 +218,9 @@ def send_news_with_images(caption, image_urls, fallback_text, followup_text="", 
 
     caption_to_send = trim_telegram_text(caption, 1024)
     if video_url:
-        result = tg(
-            "sendVideo", chat_id=CHANNEL, video=video_url,
-            caption=caption_to_send, supports_streaming=True,
-        )
+        # ابتدا فایل را روی خود Render دریافت می‌کنیم و به‌صورت multipart می‌فرستیم؛
+        # تلگرام دیگر مجبور نیست URL خارجی و گاهی موقت X را واکشی کند.
+        result = send_video_by_upload(video_url, caption_to_send)
     elif len(image_urls) == 1:
         result = send_photo(image_urls[0], caption_to_send)
     else:
@@ -169,6 +234,24 @@ def send_news_with_images(caption, image_urls, fallback_text, followup_text="", 
 
     if result and result.get("ok"):
         return result
+
+    # اگر ویدیو به هر دلیل قابل دریافت/آپلود نبود اما تصویر پست موجود بود،
+    # تصویر اصلی را منتشر کن تا خروجی به پیام متنیِ بی‌تصویر تنزل پیدا نکند.
+    if video_url and image_urls:
+        print("[هشدار] ارسال ویدیو ناموفق بود؛ ارسال تصویر(های) همراه پست به‌عنوان جایگزین.", flush=True)
+        if len(image_urls) == 1:
+            image_result = send_photo(image_urls[0], caption_to_send)
+        else:
+            media = []
+            for index, image_url in enumerate(image_urls):
+                item = {"type": "photo", "media": image_url}
+                if index == 0:
+                    item["caption"] = caption_to_send
+                media.append(item)
+            image_result = tg("sendMediaGroup", chat_id=CHANNEL, media=media)
+        if image_result and image_result.get("ok"):
+            return image_result
+
     print("[هشدار] ارسال رسانه ناموفق بود؛ متن خبر در یک پیام متنی ارسال می‌شود.", flush=True)
     return send_text(fallback_text)
 
