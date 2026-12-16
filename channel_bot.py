@@ -110,46 +110,51 @@ def tg(method, **payload):
         return None
 
 
+def trim_telegram_text(value, limit):
+    """متن را در سقف تلگرام نگه می‌دارد؛ بدون شکستن خروجی به پیام دوم."""
+    value = (value or "").strip()
+    if len(value) <= limit:
+        return value
+    if limit <= 1:
+        return value[:limit]
+    clipped = value[:limit - 1].rstrip()
+    # تا حد امکان متن را در انتهای یک کلمه قطع کن.
+    if " " in clipped and len(clipped) > limit * 0.75:
+        clipped = clipped.rsplit(" ", 1)[0]
+    return clipped.rstrip() + "…"
+
+
 def send_text(text):
+    # Telegram sendMessage: حداکثر 4096 نویسه پس از پردازش entityها.
     return tg(
         "sendMessage",
         chat_id=CHANNEL,
-        text=text,
-        parse_mode="HTML",
+        text=trim_telegram_text(text, 4096),
         link_preview_options={"is_disabled": True},
     )
 
 
 def send_photo(url, caption=""):
-    """فرستادن عکس؛ کپشن تلگرام حداکثر ۱۰۲۴ نویسه است."""
+    """فرستادن عکس با کپشن حداکثر ۱۰۲۴ نویسه."""
     return tg(
         "sendPhoto",
         chat_id=CHANNEL,
         photo=url,
-        caption=caption[:1024],
-        parse_mode="HTML",
+        caption=trim_telegram_text(caption, 1024),
     )
 
 
-def send_news_with_images(caption, image_urls, fallback_text, followup_text, video_url=""):
-    """ویدیو یا عکس را با URL مستقیم به تلگرام می‌فرستد؛ Render فایل رسانه را دانلود نمی‌کند."""
+def send_news_with_images(caption, image_urls, fallback_text, followup_text="", video_url=""):
+    """خبر را فقط در یک پیام تلگرامی منتشر می‌کند؛ کپشن رسانه حداکثر ۱۰۲۴ نویسه."""
     image_urls = list(dict.fromkeys(image_urls or []))[:10]
-
     if not video_url and not image_urls:
         return send_text(fallback_text)
 
-    full_caption = f"{caption}\n\n{followup_text}".strip()
-    caption_to_send = full_caption if len(full_caption) <= 1024 else caption[:1024]
-    send_followup = len(full_caption) > 1024
-
+    caption_to_send = trim_telegram_text(caption, 1024)
     if video_url:
         result = tg(
-            "sendVideo",
-            chat_id=CHANNEL,
-            video=video_url,
-            caption=caption_to_send,
-            parse_mode="HTML",
-            supports_streaming=True,
+            "sendVideo", chat_id=CHANNEL, video=video_url,
+            caption=caption_to_send, supports_streaming=True,
         )
     elif len(image_urls) == 1:
         result = send_photo(image_urls[0], caption_to_send)
@@ -159,35 +164,24 @@ def send_news_with_images(caption, image_urls, fallback_text, followup_text, vid
             item = {"type": "photo", "media": image_url}
             if index == 0:
                 item["caption"] = caption_to_send
-                item["parse_mode"] = "HTML"
             media.append(item)
         result = tg("sendMediaGroup", chat_id=CHANNEL, media=media)
 
     if result and result.get("ok"):
-        if send_followup:
-            followup_result = send_text(followup_text)
-            if not followup_result or not followup_result.get("ok"):
-                print("[هشدار] رسانه ارسال شد اما پیام منبع/پاورقی ارسال نشد.", flush=True)
         return result
-
-    print("[هشدار] ارسال رسانه ناموفق بود؛ متن کامل به‌صورت متنی ارسال می‌شود.", flush=True)
+    print("[هشدار] ارسال رسانه ناموفق بود؛ متن خبر در یک پیام متنی ارسال می‌شود.", flush=True)
     return send_text(fallback_text)
 
 
-def send_forwarded_telegram_media(media_items, caption, fallback_text, followup_text):
-    """Publish forwarded Telegram media by file_id, preserving photos, videos and GIFs."""
+def send_forwarded_telegram_media(media_items, caption, fallback_text, followup_text=""):
+    """انتشار رسانه فورواردشده با یک کپشن؛ بدون پیام پاورقی جداگانه."""
     media_items = media_items or []
     if not media_items:
         return send_text(fallback_text)
 
-    full_caption = f"{caption}\n\n{followup_text}".strip()
-    caption_to_send = full_caption if len(full_caption) <= 1024 else caption[:1024]
-    send_followup = len(full_caption) > 1024
+    caption_to_send = trim_telegram_text(caption, 1024)
     first_caption_used = False
     last_result = None
-
-    # Telegram animations (GIFs) cannot be members of sendMediaGroup.
-    # Photo/video albums can be grouped, in batches of up to 10.
     groupable = [m for m in media_items if m.get("type") in ("photo", "video")]
     animations = [m for m in media_items if m.get("type") == "animation"]
     if len(groupable) + len(animations) != len(media_items):
@@ -198,8 +192,8 @@ def send_forwarded_telegram_media(media_items, caption, fallback_text, followup_
         if len(batch) == 1:
             item = batch[0]
             method = "sendPhoto" if item["type"] == "photo" else "sendVideo"
-            payload = {"chat_id": CHANNEL, "caption": caption_to_send if not first_caption_used else "",
-                       "parse_mode": "HTML"}
+            payload = {"chat_id": CHANNEL,
+                       "caption": caption_to_send if not first_caption_used else ""}
             payload["photo" if item["type"] == "photo" else "video"] = item["file_id"]
             if item["type"] == "video":
                 payload["supports_streaming"] = True
@@ -210,7 +204,6 @@ def send_forwarded_telegram_media(media_items, caption, fallback_text, followup_
                 entry = {"type": item["type"], "media": item["file_id"]}
                 if not first_caption_used and not album:
                     entry["caption"] = caption_to_send
-                    entry["parse_mode"] = "HTML"
                 album.append(entry)
             last_result = tg("sendMediaGroup", chat_id=CHANNEL, media=album)
         if not last_result or not last_result.get("ok"):
@@ -219,28 +212,13 @@ def send_forwarded_telegram_media(media_items, caption, fallback_text, followup_
 
     for item in animations:
         payload = {"chat_id": CHANNEL, "animation": item["file_id"],
-                   "caption": caption_to_send if not first_caption_used else "",
-                   "parse_mode": "HTML"}
+                   "caption": caption_to_send if not first_caption_used else ""}
         last_result = tg("sendAnimation", **payload)
         if not last_result or not last_result.get("ok"):
             return last_result
         first_caption_used = True
 
-    if send_followup:
-        followup_result = send_text(followup_text)
-        if not followup_result or not followup_result.get("ok"):
-            print("[هشدار] رسانه ارسال شد اما پاورقی ارسال نشد.", flush=True)
     return last_result or send_text(fallback_text)
-
-
-def footer(tag):
-    """پاورقی یکدست: فقط لینک کانال و هشتگ‌های مرتبط، بدون شعار تبلیغاتی."""
-    clean_tags = " ".join((tag or "").split())
-    return (
-        "\n\n━━━━━━━━━━━━━━━━━━\n"
-        f'📢 <a href="{CHANNEL_LINK}">@{e(CHANNEL_NAME)}</a>\n'
-        f"{e(clean_tags)}"
-    )
 
 
 def clean_html(value):
@@ -555,21 +533,18 @@ NEWS_SOURCES = [
         "key": "hollywood",
         "name": "فیلم و سریال",
         "account": "DiscussingFilm",
-        "hashtags": "#ناکاما_ایران #اخبار_فیلم #اخبار_سریال #هالیوود",
         "heading": "🎬 اخبار فیلم و سریال",
     },
     {
         "key": "onepiece",
         "name": "وان‌پیس",
         "account": "TheWillOfMarco",
-        "hashtags": "#ناکاما_ایران #اخبار_وان_پیس #وان_پیس #انیمه",
         "heading": "🏴‍☠️ اخبار روز وان‌پیس",
     },
     {
         "key": "anime",
         "name": "انیمه",
         "account": "animecorner_ac",
-        "hashtags": "#ناکاما_ایران #اخبار_انیمه #انیمه",
         "heading": "🎌 اخبار انیمه",
     },
 ]
@@ -1193,7 +1168,7 @@ def translate_source_item(source, item, provider="gemini"):
 7) نام رسمی انیمه‌ها، فیلم‌ها، سریال‌ها، اشخاص، شخصیت‌ها، استودیوها و آثار را تا حد امکان با املای اصلی حفظ کن. اعداد، تاریخ‌ها، نام رویدادها و جزئیات مهم را دقیق نگه دار.
 8) هیچ رویداد، تاریخ، نقل‌قول، دلیل، واکنش، اسم، رتبه یا جزئیاتی را که در منبع یا داده‌های صریح آن وجود ندارد اختراع نکن. اگر منبع کوتاه است، فقط همان اطلاعات قطعی را با نثر روان بیان کن؛ برای طولانی‌تر کردن متن اطلاعات جعلی نساز.
 9) برای زیبایی بصری، از ۲ تا ۵ ایموجی مرتبط و متنوع در کل summary استفاده کن؛ ایموجی را در ابتدای بخش یا کنار موضوع مربوط قرار بده. از ردیف‌کردن ایموجی‌ها، تکرار بی‌دلیل آن‌ها و تزئینات نامرتبط خودداری کن.
-10) بین بخش‌های مستقل یک خط جداکننده کوتاه مثل «┄┄┄┄┄┄┄┄» قرار بده تا متن در تلگرام خوش‌خوان باشد. از Markdown، تگ HTML، بولد، هشتگ، لینک و امضای تبلیغاتی استفاده نکن؛ قالب انتشار این موارد را جداگانه اضافه می‌کند.
+10) بین بخش‌های مستقل یک خط جداکننده کوتاه مثل «┄┄┄┄┄┄┄┄» قرار بده تا متن در تلگرام خوش‌خوان باشد. از Markdown، تگ HTML، بولد، هشتگ، لینک، معرفی کانال و امضای تبلیغاتی استفاده نکن. متن را موجز نگه دار و از توضیحات تکراری پرهیز کن.
 11) از مقدمه‌های کلیشه‌ای، نظر شخصی، منبع‌نویسی و عبارت‌هایی مثل «طبق گزارش‌ها» مگر آنکه در متن منبع آمده باشد، خودداری کن.
 12) اگر پست صرفاً تبلیغ، لینک بدون توضیح، متن نامفهوم یا فاقد خبر قابل‌تأیید است، دقیقاً NO_VERIFIED_NEWS برگردان.
 
@@ -1354,7 +1329,6 @@ def process_direct_post(post_url, provider="gemini", review_chat_id=None):
     source = {
         "key": f"direct_{info['platform']}_{info['account'].lower()}",
         "name": info["name"], "account": info["account"],
-        "hashtags": "#ناکاما_ایران #اخبار #انیمه #فیلم_و_سریال",
         "heading": "📰 پست منتخب ناکاماایران",
     }
     if info["platform"] == "instagram":
@@ -1867,16 +1841,13 @@ def _source_for_key(source_key):
     source = next((x for x in NEWS_SOURCES if x["key"] == source_key), None)
     if source_key == "onepiece_fact":
         return {"key": "onepiece_fact", "name": "فکت وان‌پیس", "account": "pewpiece",
-                "hashtags": "#ناکاما_ایران #فکت_وان_پیس #وان_پیس #OnePiece",
                 "heading": "🏴‍☠️ فکت وان‌پیس"}
     if source_key == "direct_telegram_forward":
         return {"key": source_key, "name": "پیام فورواردشده تلگرام", "account": "Telegram",
-                "hashtags": "#ناکاما_ایران #اخبار #سرگرمی",
                 "heading": "📨 پست منتخب ناکاماایران"}
     if source is None and source_key.startswith("direct_"):
         account = source_key[len("direct_"):]
-        source = {"key": source_key, "name": f"پست مستقیم از @{account}", "account": account,
-                  "hashtags": "#ناکاما_ایران #اخبار #انیمه #فیلم_و_سریال", "heading": "📰 پست منتخب ناکاماایران"}
+        source = {"key": source_key, "name": f"پست مستقیم از @{account}", "account": account, "heading": "📰 پست منتخب ناکاماایران"}
     return source
 
 
@@ -1909,22 +1880,14 @@ def publish_pending_news(row_id, callback_query=None, corrected_body=None):
         db_set_pending_status(row_id, "error")
         return False
     db_set_pending_status(row_id, "publishing")
-    caption = (
-        f"╭━━━━━━━━━━━━━━━━━━╮\n"
-        f"   {source['heading']}\n"
-        f"╰━━━━━━━━━━━━━━━━━━╯\n\n"
-        f"✦ <b>{e(title)}</b>\n\n"
-        f"{e(body)}\n\n"
-        f"━━━━━━━━━━━━━━━━━━"
-    )
-    followup = footer(source["hashtags"])
+    # فقط تیتر و متن خبر؛ بدون معرفی کانال، لینک کانال یا هشتگ.
+    # سقف پیام متنی ۴۰۹۶ و سقف کپشن رسانه ۱۰۲۴ نویسه است.
+    caption = f"{source['heading']}\n\n{title}\n\n{body}"
     if source_key == "direct_telegram_forward" and image_urls and isinstance(image_urls[0], dict):
-        result = send_forwarded_telegram_media(
-            image_urls, caption, caption + "\n\n" + followup, followup
-        )
+        result = send_forwarded_telegram_media(image_urls, caption, caption)
     else:
         result = send_news_with_images(
-            caption, image_urls or [], caption + "\n\n" + followup, followup,
+            caption, image_urls or [], caption,
             video_url=video_url or "",
         )
     if result and result.get("ok"):
