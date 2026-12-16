@@ -111,6 +111,45 @@ def tg(method, **payload):
         return None
 
 
+def format_news_caption(heading, title, body, hashtags=""):
+    """قالب قدیمی ناکاماایران همراه لینک کانال و هشتگ‌های دسته‌بندی."""
+    safe_heading = e(heading)
+    safe_title = e(title)
+    tags = (hashtags or "#ناکاما_ایران #انیمه").strip()
+    safe_tags = e(tags)
+    channel_footer = (
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📢 <a href=\"{html.escape(CHANNEL_LINK, quote=True)}\">@{e(CHANNEL_NAME)}</a>\n"
+        f"{safe_tags}"
+    )
+    raw_paragraphs = [part.strip() for part in re.split(r"\n\s*\n", (body or "").strip()) if part.strip()]
+
+    def compose(paragraphs):
+        body_text = "\n┄┄┄┄┄┄┄┄\n".join(e(part) for part in paragraphs)
+        return (
+            f"╭━━━━━━━━━━━━━━━━━━╮\n"
+            f"   {safe_heading}\n"
+            f"╰━━━━━━━━━━━━━━━━━━╯\n\n"
+            f"✦ <b>{safe_title}</b>\n\n"
+            f"{body_text}\n\n"
+            f"{channel_footer}"
+        )
+
+    caption = compose(raw_paragraphs)
+    # کپشن رسانه‌ای تلگرام حداکثر ۱۰۲۴ نویسه است؛ لینک و هشتگ‌ها حفظ می‌شوند.
+    while len(caption) > 1000 and raw_paragraphs:
+        last = raw_paragraphs[-1]
+        excess = len(caption) - 1000 + 1
+        keep = max(0, len(last) - excess)
+        if keep > 0:
+            shortened = last[:keep].rsplit(" ", 1)[0].rstrip()
+            raw_paragraphs[-1] = (shortened or last[:keep].rstrip()) + "…"
+        else:
+            raw_paragraphs.pop()
+        caption = compose(raw_paragraphs)
+    return caption
+
+
 def trim_telegram_text(value, limit):
     """متن را در سقف تلگرام نگه می‌دارد؛ بدون شکستن خروجی به پیام دوم."""
     value = (value or "").strip()
@@ -125,24 +164,28 @@ def trim_telegram_text(value, limit):
     return clipped.rstrip() + "…"
 
 
-def send_text(text):
+def send_text(text, parse_mode=None):
     # Telegram sendMessage: حداکثر 4096 نویسه پس از پردازش entityها.
-    return tg(
-        "sendMessage",
-        chat_id=CHANNEL,
-        text=trim_telegram_text(text, 4096),
-        link_preview_options={"is_disabled": True},
-    )
+    payload = {
+        "chat_id": CHANNEL,
+        "text": trim_telegram_text(text, 4096),
+        "link_preview_options": {"is_disabled": True},
+    }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    return tg("sendMessage", **payload)
 
 
-def send_photo(url, caption=""):
+def send_photo(url, caption="", parse_mode=None):
     """فرستادن عکس با کپشن حداکثر ۱۰۲۴ نویسه."""
-    return tg(
-        "sendPhoto",
-        chat_id=CHANNEL,
-        photo=url,
-        caption=trim_telegram_text(caption, 1024),
-    )
+    payload = {
+        "chat_id": CHANNEL,
+        "photo": url,
+        "caption": trim_telegram_text(caption, 1024),
+    }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    return tg("sendPhoto", **payload)
 
 
 def send_video_by_upload(video_url, caption=""):
@@ -190,6 +233,7 @@ def send_video_by_upload(video_url, caption=""):
                     data={
                         "chat_id": CHANNEL,
                         "caption": trim_telegram_text(caption, 1024),
+                        "parse_mode": "HTML",
                         "supports_streaming": "true",
                     },
                     files={"video": ("nakama_video.mp4", video_file, "video/mp4")},
@@ -214,7 +258,7 @@ def send_news_with_images(caption, image_urls, fallback_text, followup_text="", 
     """خبر را فقط در یک پیام تلگرامی منتشر می‌کند؛ کپشن رسانه حداکثر ۱۰۲۴ نویسه."""
     image_urls = list(dict.fromkeys(image_urls or []))[:10]
     if not video_url and not image_urls:
-        return send_text(fallback_text)
+        return send_text(fallback_text, parse_mode="HTML")
 
     caption_to_send = trim_telegram_text(caption, 1024)
     if video_url:
@@ -222,13 +266,14 @@ def send_news_with_images(caption, image_urls, fallback_text, followup_text="", 
         # تلگرام دیگر مجبور نیست URL خارجی و گاهی موقت X را واکشی کند.
         result = send_video_by_upload(video_url, caption_to_send)
     elif len(image_urls) == 1:
-        result = send_photo(image_urls[0], caption_to_send)
+        result = send_photo(image_urls[0], caption_to_send, parse_mode="HTML")
     else:
         media = []
         for index, image_url in enumerate(image_urls):
             item = {"type": "photo", "media": image_url}
             if index == 0:
                 item["caption"] = caption_to_send
+                item["parse_mode"] = "HTML"
             media.append(item)
         result = tg("sendMediaGroup", chat_id=CHANNEL, media=media)
 
@@ -240,20 +285,21 @@ def send_news_with_images(caption, image_urls, fallback_text, followup_text="", 
     if video_url and image_urls:
         print("[هشدار] ارسال ویدیو ناموفق بود؛ ارسال تصویر(های) همراه پست به‌عنوان جایگزین.", flush=True)
         if len(image_urls) == 1:
-            image_result = send_photo(image_urls[0], caption_to_send)
+            image_result = send_photo(image_urls[0], caption_to_send, parse_mode="HTML")
         else:
             media = []
             for index, image_url in enumerate(image_urls):
                 item = {"type": "photo", "media": image_url}
                 if index == 0:
                     item["caption"] = caption_to_send
+                    item["parse_mode"] = "HTML"
                 media.append(item)
             image_result = tg("sendMediaGroup", chat_id=CHANNEL, media=media)
         if image_result and image_result.get("ok"):
             return image_result
 
     print("[هشدار] ارسال رسانه ناموفق بود؛ متن خبر در یک پیام متنی ارسال می‌شود.", flush=True)
-    return send_text(fallback_text)
+    return send_text(fallback_text, parse_mode="HTML")
 
 
 def send_forwarded_telegram_media(media_items, caption, fallback_text, followup_text=""):
@@ -276,7 +322,8 @@ def send_forwarded_telegram_media(media_items, caption, fallback_text, followup_
             item = batch[0]
             method = "sendPhoto" if item["type"] == "photo" else "sendVideo"
             payload = {"chat_id": CHANNEL,
-                       "caption": caption_to_send if not first_caption_used else ""}
+                       "caption": caption_to_send if not first_caption_used else "",
+                       "parse_mode": "HTML"}
             payload["photo" if item["type"] == "photo" else "video"] = item["file_id"]
             if item["type"] == "video":
                 payload["supports_streaming"] = True
@@ -287,6 +334,7 @@ def send_forwarded_telegram_media(media_items, caption, fallback_text, followup_
                 entry = {"type": item["type"], "media": item["file_id"]}
                 if not first_caption_used and not album:
                     entry["caption"] = caption_to_send
+                    entry["parse_mode"] = "HTML"
                 album.append(entry)
             last_result = tg("sendMediaGroup", chat_id=CHANNEL, media=album)
         if not last_result or not last_result.get("ok"):
@@ -295,7 +343,8 @@ def send_forwarded_telegram_media(media_items, caption, fallback_text, followup_
 
     for item in animations:
         payload = {"chat_id": CHANNEL, "animation": item["file_id"],
-                   "caption": caption_to_send if not first_caption_used else ""}
+                   "caption": caption_to_send if not first_caption_used else "",
+                   "parse_mode": "HTML"}
         last_result = tg("sendAnimation", **payload)
         if not last_result or not last_result.get("ok"):
             return last_result
@@ -617,18 +666,21 @@ NEWS_SOURCES = [
         "name": "فیلم و سریال",
         "account": "DiscussingFilm",
         "heading": "🎬 اخبار فیلم و سریال",
+        "hashtags": "#ناکاما_ایران #اخبار_فیلم_و_سریال #فیلم_و_سریال",
     },
     {
         "key": "onepiece",
         "name": "وان‌پیس",
         "account": "TheWillOfMarco",
         "heading": "🏴‍☠️ اخبار روز وان‌پیس",
+        "hashtags": "#ناکاما_ایران #اخبار_وان_پیس #وان_پیس #OnePiece",
     },
     {
         "key": "anime",
         "name": "انیمه",
         "account": "animecorner_ac",
         "heading": "🎌 اخبار انیمه",
+        "hashtags": "#ناکاما_ایران #اخبار_انیمه #انیمه",
     },
 ]
 
@@ -1924,13 +1976,14 @@ def _source_for_key(source_key):
     source = next((x for x in NEWS_SOURCES if x["key"] == source_key), None)
     if source_key == "onepiece_fact":
         return {"key": "onepiece_fact", "name": "فکت وان‌پیس", "account": "pewpiece",
-                "heading": "🏴‍☠️ فکت وان‌پیس"}
+                "heading": "🏴‍☠️ فکت وان‌پیس", "hashtags": "#ناکاما_ایران #فکت_وان_پیس #وان_پیس #OnePiece"}
     if source_key == "direct_telegram_forward":
         return {"key": source_key, "name": "پیام فورواردشده تلگرام", "account": "Telegram",
-                "heading": "📨 پست منتخب ناکاماایران"}
+                "heading": "📨 پست منتخب ناکاماایران", "hashtags": "#ناکاما_ایران #انیمه #وان_پیس"}
     if source is None and source_key.startswith("direct_"):
         account = source_key[len("direct_"):]
-        source = {"key": source_key, "name": f"پست مستقیم از @{account}", "account": account, "heading": "📰 پست منتخب ناکاماایران"}
+        source = {"key": source_key, "name": f"پست مستقیم از @{account}", "account": account,
+                  "heading": "📰 پست منتخب ناکاماایران", "hashtags": "#ناکاما_ایران #اخبار #انیمه #فیلم_و_سریال"}
     return source
 
 
@@ -1963,9 +2016,9 @@ def publish_pending_news(row_id, callback_query=None, corrected_body=None):
         db_set_pending_status(row_id, "error")
         return False
     db_set_pending_status(row_id, "publishing")
-    # فقط تیتر و متن خبر؛ بدون معرفی کانال، لینک کانال یا هشتگ.
+    # قالب قدیمی به‌همراه لینک کانال و هشتگ‌های مرتبط با دسته.
     # سقف پیام متنی ۴۰۹۶ و سقف کپشن رسانه ۱۰۲۴ نویسه است.
-    caption = f"{source['heading']}\n\n{title}\n\n{body}"
+    caption = format_news_caption(source["heading"], title, body, source.get("hashtags", ""))
     if source_key == "direct_telegram_forward" and image_urls and isinstance(image_urls[0], dict):
         result = send_forwarded_telegram_media(image_urls, caption, caption)
     else:
