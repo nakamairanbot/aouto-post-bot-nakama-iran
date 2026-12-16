@@ -35,9 +35,7 @@ SAMBANOVA_MODEL = os.environ.get("SAMBANOVA_MODEL", "gemma-4-31B-it").strip()
 SAMBANOVA_URL = "https://api.sambanova.ai/v1/chat/completions"
 CLOUDFLARE_API_TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
 CLOUDFLARE_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
-# منبع جایگزین مستقل برای دریافت پست‌های عمومی X؛ اختیاری و فقط در صورت تنظیم کلید فعال می‌شود.
-TWITTERAPI_IO_API_KEY = os.environ.get("TWITTERAPI_IO_API_KEY", "").strip()
-TWITTERAPI_IO_BASE = "https://api.twitterapi.io"
+# دریافت خبر فقط از مسیرهای رایگان عمومی؛ هیچ API پولی فراخوانی نمی‌شود.
 CLOUDFLARE_MODEL = os.environ.get("CLOUDFLARE_MODEL", "@cf/google/gemma-4-26b-a4b-it").strip()
 CLOUDFLARE_FALLBACK_MODEL = "@cf/google/gemma-4-26b-a4b-it"
 CLOUDFLARE_URL = (
@@ -467,7 +465,7 @@ def fetch_news_from_feed(feed_url):
         return results
 
     except Exception as ex:
-        print(f"[خطای X/RSSHub] {feed_url}: {ex}", flush=True)
+        print(f"[خطای RSS] {feed_url}: {ex}", flush=True)
         return None
 
 
@@ -807,77 +805,86 @@ def db_set_state(key, value):
         conn.commit()
 
 
-def fetch_news_from_twitterapi_io(account):
-    """دریافت تایم‌لاین عمومی X از TwitterAPI.io؛ فقط به‌عنوان fallback مستقل RSSHub."""
-    if not TWITTERAPI_IO_API_KEY:
-        print("[TwitterAPI.io] کلید TWITTERAPI_IO_API_KEY تنظیم نشده؛ fallback غیرفعال است.", flush=True)
-        return None
-
-    try:
+def fetch_news_from_fxtwitter_api(account, max_pages=2):
+    """دریافت تایم‌لاین عمومی X از API عمومی FxTwitter؛ بدون کلید و هزینه."""
+    base_url = f"https://api.fxtwitter.com/2/profile/{account}/statuses"
+    cursor = None
+    results = []
+    for _ in range(max_pages):
+        params = {"count": 100, "with_replies": "false"}
+        if cursor:
+            params["cursor"] = cursor
         response = requests.get(
-            f"{TWITTERAPI_IO_BASE}/twitter/user/last_tweets",
-            headers={"X-API-Key": TWITTERAPI_IO_API_KEY, "Accept": "application/json"},
-            params={"userName": account, "includeReplies": "false"},
-            timeout=(10, 35),
+            base_url, params=params,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; NakamaIranNewsBot/1.0)",
+                     "Accept": "application/json"},
+            timeout=(12, 35),
         )
         response.raise_for_status()
-        payload = response.json()
-        if payload.get("status") == "error":
-            raise RuntimeError(payload.get("msg") or "API returned status=error")
+        data = response.json()
+        if not isinstance(data, dict) or data.get("code") not in (1, 200):
+            raise RuntimeError(f"FxTwitter API پاسخ معتبر نداد: {str(data)[:250]}")
 
-        data = payload.get("data") or {}
-        tweets = data.get("tweets") or []
-        now = datetime.now(timezone.utc)
-        results = []
-        for tweet in tweets[:100]:
-            text = (tweet.get("text") or "").strip()
-            created = parse_feed_date(tweet.get("createdAt") or tweet.get("created_at"))
-            tweet_id = str(tweet.get("id") or "").strip()
-            if not text or not created or not tweet_id or created > now + timedelta(minutes=10):
+        statuses = data.get("results") or []
+        for status in statuses:
+            if not isinstance(status, dict) or status.get("type") == "tombstone":
                 continue
-
-            url = tweet.get("url") or tweet.get("twitterUrl") or f"https://x.com/{account}/status/{tweet_id}"
-            media_items = []
-            for container in (tweet.get("extendedEntities"), tweet.get("entities")):
-                if isinstance(container, dict):
-                    media_items.extend(container.get("media") or [])
-            image_urls, video_url = [], ""
-            for media in media_items:
-                if not isinstance(media, dict):
+            text_value = clean_html(str(status.get("text") or ""))
+            created = parse_feed_date(status.get("created_at") or status.get("createdAt"))
+            link = str(status.get("url") or "").strip()
+            status_id = str(status.get("id") or "").strip()
+            if not link and status_id:
+                link = f"https://x.com/{account}/status/{status_id}"
+            if not text_value or not link or not created or len(text_value) < 25:
+                continue
+            media = status.get("media") or {}
+            image_urls = [x.get("url") for x in (media.get("photos") or [])
+                          if isinstance(x, dict) and x.get("url")]
+            video_url = ""
+            for video in media.get("videos") or []:
+                if not isinstance(video, dict):
                     continue
-                media_type = (media.get("type") or "").lower()
-                image_url = media.get("media_url_https") or media.get("media_url") or media.get("url")
-                if media_type in ("photo", "image") and image_url:
-                    image_urls.append(image_url)
-                if media_type in ("video", "animated_gif"):
-                    variants = (media.get("video_info") or {}).get("variants") or []
-                    mp4s = [v for v in variants if v.get("content_type") == "video/mp4" and v.get("url")]
-                    if mp4s:
-                        video_url = max(mp4s, key=lambda v: v.get("bitrate", 0)).get("url", "")
-
-            description = clean_html(text)
-            if len(description) < 25:
-                continue
+                formats = sorted(video.get("formats") or [],
+                                 key=lambda x: x.get("bitrate", 0), reverse=True)
+                match = next((x.get("url") for x in formats
+                              if x.get("container") == "mp4" and x.get("url")), "")
+                if match:
+                    video_url = match
+                    break
             results.append({
-                "title": description[:500],
-                "description": description[:3000],
-                "link": url,
-                "published": created.isoformat(),
+                "title": text_value[:500], "description": text_value[:3000],
+                "link": link, "published": created.isoformat(),
                 "source": "X @" + account,
                 "image_urls": list(dict.fromkeys(image_urls))[:10],
                 "video_url": video_url,
             })
+        next_cursor = (data.get("cursor") or {}).get("bottom")
+        if not statuses or not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
 
-        results.sort(key=lambda item: item["published"], reverse=True)
-        print(
-            f"[TwitterAPI.io] @{account} -> {len(results)} پست قابل‌استفاده؛ "
-            f"{sum(len(x.get('image_urls', [])) for x in results)} تصویر و "
-            f"{sum(bool(x.get('video_url')) for x in results)} ویدیو.",
-            flush=True,
-        )
-        return results
+    results.sort(key=lambda item: item["published"], reverse=True)
+    print(f"[FxTwitter API] @{account} -> {len(results)} پست قابل‌استفاده.", flush=True)
+    return results
+
+
+def fetch_news_from_fxtwitter(account):
+    """چند مسیر عمومی FxTwitter/FxEmbed را به‌ترتیب امتحان می‌کند."""
+    feed_urls = [
+        f"https://fxtwitter.com/{account}/feed.xml?count=100&with_replies=0",
+        f"https://fixupx.com/{account}/feed.xml?count=100&with_replies=0",
+        f"https://fxtwitter.com/{account}/feed.atom.xml?count=100&with_replies=0",
+        f"https://fixupx.com/{account}/feed.atom.xml?count=100&with_replies=0",
+    ]
+    for feed_url in feed_urls:
+        items = fetch_news_from_feed(feed_url)
+        if items:
+            print(f"[FxTwitter RSS] @{account}: دریافت موفق از {feed_url.split('/')[2]}.", flush=True)
+            return items
+    try:
+        return fetch_news_from_fxtwitter_api(account)
     except Exception as ex:
-        print(f"[خطای TwitterAPI.io] @{account}: {ex}", flush=True)
+        print(f"[خطای FxTwitter API] @{account}: {ex}", flush=True)
         return None
 
 
@@ -911,15 +918,15 @@ def fetch_source_news(source, route_params=None):
 
     if all_items is None:
         print(
-            f"[X/RSSHub] دریافت فید @{X_ACCOUNT} با مسیر معمولی و جایگزین ناموفق بود؛ "
-            "fallback مستقل TwitterAPI.io بررسی می‌شود.",
+            f"[X/RSSHub] آینه‌های RSSHub برای @{X_ACCOUNT} ناموفق بودند؛ "
+            "مسیرهای رایگان FxTwitter RSS و API بررسی می‌شوند.",
             flush=True,
         )
-        all_items = fetch_news_from_twitterapi_io(X_ACCOUNT)
+        all_items = fetch_news_from_fxtwitter(X_ACCOUNT)
 
     if all_items is None:
         print(
-            f"[X] دریافت پست‌های @{X_ACCOUNT} از RSSHub و TwitterAPI.io ناموفق بود؛ "
+            f"[X] دریافت پست‌های @{X_ACCOUNT} از تمام مسیرهای رایگان RSSHub/FxTwitter ناموفق بود؛ "
             "هیچ خبری برای پردازش وجود ندارد.",
             flush=True,
         )
