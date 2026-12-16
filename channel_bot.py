@@ -51,9 +51,9 @@ TIMEZONE = "Asia/Tehran"
 # تنظیمات هوش مصنوعی و دریافت خبر
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
 
-# فعلاً فقط همین حساب X منبع خبر است.
-# RSSHub پست‌های عمومی X را به RSS تبدیل می‌کند؛ سایت‌های خبری غیرفعال‌اند.
-X_ACCOUNT = "pewpiece"  # منبع فعلی اخبار: @pewpiece
+# حساب X در هر بار اجرا از تنظیمات دسته خبری تعیین می‌شود.
+# مقدار اولیه فقط برای توابع مشترک و فکت وان‌پیس است.
+X_ACCOUNT = "pewpiece"
 # چند نمونه عمومی RSSHub؛ اگر یکی در دسترس نبود، بعدی امتحان می‌شود.
 # این‌ها فقط آینه‌های یک منبع‌اند؛ تنها حساب خبری همان X_ACCOUNT است.
 RSSHUB_INSTANCES = [
@@ -369,7 +369,7 @@ def extract_tweet_video(item, description):
             return url
     return ""
 
-def fetch_news_from_feed(feed_url):
+def fetch_news_from_feed(feed_url, timeout=(15, 60)):
     """دریافت پست‌های حساب X از یک نمونه RSSHub؛ بدون دانلود فایل عکس روی Render."""
     try:
         response = requests.get(
@@ -378,7 +378,7 @@ def fetch_news_from_feed(feed_url):
                 "User-Agent": "Mozilla/5.0 (compatible; NakamaIranNewsBot/1.0)",
                 "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
             },
-            timeout=(15, 60),
+            timeout=timeout,
             allow_redirects=True,
         )
         response.raise_for_status()
@@ -450,7 +450,9 @@ def fetch_news_from_feed(feed_url):
                 "description": description_clean[:3000],
                 "link": link.strip(),
                 "published": published.isoformat(),
-                "source": "X @" + X_ACCOUNT,
+                "source": ("وب‌سایت " + feed_url.split('/')[2]
+                           if feed_url.split('/')[2] in {"discussingfilm.net", "animecorner.me"}
+                           else "X @" + X_ACCOUNT),
                 "image_urls": extract_tweet_images(item, description),
                 "video_url": extract_tweet_video(item, description),
             })
@@ -805,130 +807,111 @@ def db_set_state(key, value):
         conn.commit()
 
 
-def fetch_news_from_fxtwitter_api(account, max_pages=2):
-    """دریافت تایم‌لاین عمومی X از API عمومی FxTwitter؛ بدون کلید و هزینه."""
-    base_url = f"https://api.fxtwitter.com/2/profile/{account}/statuses"
-    cursor = None
-    results = []
-    for _ in range(max_pages):
-        params = {"count": 100, "with_replies": "false"}
-        if cursor:
-            params["cursor"] = cursor
-        response = requests.get(
-            base_url, params=params,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; NakamaIranNewsBot/1.0)",
-                     "Accept": "application/json"},
-            timeout=(12, 35),
-        )
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, dict) or data.get("code") not in (1, 200):
-            raise RuntimeError(f"FxTwitter API پاسخ معتبر نداد: {str(data)[:250]}")
-
-        statuses = data.get("results") or []
-        for status in statuses:
-            if not isinstance(status, dict) or status.get("type") == "tombstone":
-                continue
-            text_value = clean_html(str(status.get("text") or ""))
-            created = parse_feed_date(status.get("created_at") or status.get("createdAt"))
-            link = str(status.get("url") or "").strip()
-            status_id = str(status.get("id") or "").strip()
-            if not link and status_id:
-                link = f"https://x.com/{account}/status/{status_id}"
-            if not text_value or not link or not created or len(text_value) < 25:
-                continue
-            media = status.get("media") or {}
-            image_urls = [x.get("url") for x in (media.get("photos") or [])
-                          if isinstance(x, dict) and x.get("url")]
-            video_url = ""
-            for video in media.get("videos") or []:
-                if not isinstance(video, dict):
-                    continue
-                formats = sorted(video.get("formats") or [],
-                                 key=lambda x: x.get("bitrate", 0), reverse=True)
-                match = next((x.get("url") for x in formats
-                              if x.get("container") == "mp4" and x.get("url")), "")
-                if match:
-                    video_url = match
-                    break
-            results.append({
-                "title": text_value[:500], "description": text_value[:3000],
-                "link": link, "published": created.isoformat(),
-                "source": "X @" + account,
-                "image_urls": list(dict.fromkeys(image_urls))[:10],
-                "video_url": video_url,
-            })
-        next_cursor = (data.get("cursor") or {}).get("bottom")
-        if not statuses or not next_cursor or next_cursor == cursor:
-            break
-        cursor = next_cursor
-
-    results.sort(key=lambda item: item["published"], reverse=True)
-    print(f"[FxTwitter API] @{account} -> {len(results)} پست قابل‌استفاده.", flush=True)
-    return results
-
-
 def fetch_news_from_fxtwitter(account):
-    """چند مسیر عمومی FxTwitter/FxEmbed را به‌ترتیب امتحان می‌کند."""
+    """فیدهای RSS/Atom مستند FxEmbed؛ بدون API Key و بدون مسیرهای نامعتبر."""
     feed_urls = [
-        f"https://fxtwitter.com/{account}/feed.xml?count=100&with_replies=0",
-        f"https://fixupx.com/{account}/feed.xml?count=100&with_replies=0",
-        f"https://fxtwitter.com/{account}/feed.atom.xml?count=100&with_replies=0",
-        f"https://fixupx.com/{account}/feed.atom.xml?count=100&with_replies=0",
+        f"https://fxtwitter.com/{account}/feed.xml",
+        f"https://fixupx.com/{account}/feed.xml",
+        f"https://fxtwitter.com/{account}/feed.atom.xml",
+        f"https://fixupx.com/{account}/feed.atom.xml",
     ]
     for feed_url in feed_urls:
-        items = fetch_news_from_feed(feed_url)
+        items = fetch_news_from_feed(feed_url, timeout=(8, 18))
         if items:
             print(f"[FxTwitter RSS] @{account}: دریافت موفق از {feed_url.split('/')[2]}.", flush=True)
             return items
-    try:
-        return fetch_news_from_fxtwitter_api(account)
-    except Exception as ex:
-        print(f"[خطای FxTwitter API] @{account}: {ex}", flush=True)
-        return None
+    return None
+
+
+# نمونه‌های Nitter/Teapaw که وضعیت عمومی آن‌ها در tracker بررسی می‌شود.
+# مسیر RSS استاندارد این سرویس‌ها /{username}/rss است.
+NITTER_INSTANCES = [
+    "https://teapawt.org",
+    "https://teapaw.org",
+    "https://teapawt.net",
+    "https://nitter.cf",
+    "https://nitter.gq",
+    "https://xitter.cf",
+    "https://xitter.gq",
+]
+
+
+def fetch_news_from_nitter(account):
+    """تلاش محدود و ترتیبی برای RSS نمونه‌های عمومی Nitter/Teapaw."""
+    for instance in NITTER_INSTANCES:
+        feed_url = f"{instance.rstrip('/')}/{account}/rss"
+        items = fetch_news_from_feed(feed_url, timeout=(6, 12))
+        if items:
+            print(f"[Nitter RSS] @{account}: دریافت موفق از {instance}.", flush=True)
+            return items
+    return None
+
+
+# فیدهای وب‌سایت‌های رسمی همان ناشر؛ فقط جایگزین پشتیبان X هستند.
+# برای حسابی که وب‌سایت خبری هم‌نام/رسمی ندارد، فید نامرتبط تعریف نمی‌کنیم.
+OFFICIAL_NEWS_FEEDS = {
+    "hollywood": ["https://discussingfilm.net/feed/"],
+    "anime": ["https://animecorner.me/feed/"],
+}
+
+
+def fetch_news_from_official_site(source):
+    """دریافت RSS وب‌سایت رسمی ناشر به‌عنوان آخرین پشتیبان رایگان."""
+    for feed_url in OFFICIAL_NEWS_FEEDS.get(source.get("key"), []):
+        items = fetch_news_from_feed(feed_url, timeout=(8, 20))
+        if items:
+            for item in items:
+                item["source"] = source.get("name", "وب‌سایت رسمی")
+            print(f"[Official RSS] {source.get('key')}: دریافت موفق از {feed_url}.", flush=True)
+            return items
+    return None
 
 
 def fetch_source_news(source, route_params=None):
     global X_ACCOUNT, X_FEED_PATH
     X_ACCOUNT = source["account"]
-    # ابتدا مسیر معمولی RSSHub امتحان می‌شود. فقط برای منبع انیمه، اگر تمام
-    # آینه‌ها شکست خوردند، یک بار دیگر با Web API اجباری RSSHub تلاش می‌کنیم.
     route = route_params or "exclude_replies"
     route_candidates = [route]
     if source.get("key") == "anime" and route_params is None:
         route_candidates.append("forceWebApi=1&includeReplies=0&includeRts=0")
 
     all_items = None
+    # لایه اول: آینه‌های RSSHub؛ پاسخ خالی نیز نباید مانع امتحان آینه بعدی شود.
     for route_index, candidate_route in enumerate(route_candidates):
         X_FEED_PATH = f"/twitter/user/{X_ACCOUNT}/{candidate_route}"
         if route_index > 0:
             print(
                 f"[X/RSSHub] مسیر معمولی برای @{X_ACCOUNT} در دسترس نبود؛ "
-                "تلاش جایگزین با forceWebApi=1 شروع شد.",
-                flush=True,
+                "تلاش جایگزین با forceWebApi=1 شروع شد.", flush=True,
             )
         for instance in RSSHUB_INSTANCES:
             url = instance.rstrip("/") + X_FEED_PATH
             items = fetch_news_from_feed(url)
-            if items is not None:
+            if items:
                 all_items = items
                 break
-        if all_items is not None:
+        if all_items:
             break
 
-    if all_items is None:
-        print(
-            f"[X/RSSHub] آینه‌های RSSHub برای @{X_ACCOUNT} ناموفق بودند؛ "
-            "مسیرهای رایگان FxTwitter RSS و API بررسی می‌شوند.",
-            flush=True,
-        )
+    # لایه دوم: نمونه‌های عمومی Nitter/Teapaw با مسیر RSS استاندارد.
+    if not all_items:
+        print(f"[Nitter] بررسی نمونه‌های عمومی برای @{X_ACCOUNT}.", flush=True)
+        all_items = fetch_news_from_nitter(X_ACCOUNT)
+
+    # لایه سوم: فیدهای RSS/Atom رسمی FxEmbed، بدون پارامترهای غیرضروری.
+    if not all_items:
+        print(f"[FxTwitter RSS] بررسی فیدهای جایگزین برای @{X_ACCOUNT}.", flush=True)
         all_items = fetch_news_from_fxtwitter(X_ACCOUNT)
 
-    if all_items is None:
+    # لایه چهارم: وب‌سایت رسمی همان ناشر، در صورت وجود فید معتبر.
+    if not all_items:
+        print(f"[Official RSS] بررسی وب‌سایت رسمی برای دسته {source.get('key')}.", flush=True)
+        all_items = fetch_news_from_official_site(source)
+
+    if not all_items:
         print(
-            f"[X] دریافت پست‌های @{X_ACCOUNT} از تمام مسیرهای رایگان RSSHub/FxTwitter ناموفق بود؛ "
-            "هیچ خبری برای پردازش وجود ندارد.",
-            flush=True,
+            f"[X/NEWS] تمام مسیرهای رایگان برای @{X_ACCOUNT} ناموفق یا خالی بودند؛ "
+            "هیچ خبری برای پردازش وجود ندارد.", flush=True,
         )
         return []
 
