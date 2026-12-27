@@ -1659,6 +1659,33 @@ def translate_source_item(source, item, provider="gemini"):
     return parsed
 
 
+def translate_source_item_with_fallback(source, item, preferred_provider="gemini"):
+    """ابتدا Gemini (با هر دو کلیدش)؛ در صورت خطای فنی Groq و سپس Cloudflare."""
+    providers = ["gemini", "groq", "cloudflare"]
+    # این مسیر برای ورودی‌های خودکار است؛ ترتیب ثابت و مستقل از انتخاب‌های قدیمی منو می‌ماند.
+    errors = []
+    for provider in providers:
+        if provider == "gemini" and not (GEMINI_KEY or GEMINI_KEY2):
+            errors.append("Gemini: هیچ کلیدی تنظیم نشده")
+            continue
+        if provider == "groq" and not GROQ_KEY:
+            errors.append("Groq: GROQ_KEY تنظیم نشده")
+            continue
+        if provider == "cloudflare" and not (CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID):
+            errors.append("Cloudflare: توکن یا شناسه حساب تنظیم نشده")
+            continue
+        try:
+            print(f"[AI AUTO FALLBACK] شروع پردازش با {provider}؛ منبع=@{source.get('account', 'unknown')}", flush=True)
+            result = translate_source_item(source, item, provider=provider)
+            # NO_VERIFIED_NEWS به معنی رد آگاهانه محتواست، نه شکست سرویس؛ به مدل بعدی پاس نمی‌دهیم.
+            print(f"[AI AUTO FALLBACK] پردازش با {provider} {'موفق بود' if result is not None else 'محتوا را فاقد خبر قابل‌تأیید دانست'}.", flush=True)
+            return result
+        except Exception as ex:
+            errors.append(f"{provider}: {str(ex)[:350]}")
+            print(f"[AI AUTO FALLBACK] خطا در {provider}: {ex}", flush=True)
+    raise RuntimeError("همه موتورهای هوش مصنوعی ناموفق بودند. ترتیب تلاش: Gemini → Groq → Cloudflare. جزئیات: " + " | ".join(errors))
+
+
 def review_message_text(source, item, title, body):
     link = html.escape(item["link"], quote=True)
     source_title = e(item.get("title", "پست منبع")[:160])
@@ -1893,7 +1920,7 @@ def process_direct_post(post_url, provider="gemini", review_chat_id=None):
     source = {
         "key": f"direct_{info['platform']}_{info['account'].lower()}",
         "name": info["name"], "account": info["account"],
-        "heading": "📰 پست منتخب ناکاماایران",
+        "heading": "✨ پیشنهادی ناکاماایران",
     }
     if info["platform"] == "instagram":
         item = fetch_instagram_post_metadata(info["canonical"])
@@ -1931,7 +1958,7 @@ def process_direct_post(post_url, provider="gemini", review_chat_id=None):
         print(f"[NEWS] لینک مستقیم قبلاً پردازش شده است: {item['link']}", flush=True)
         return 0
     try:
-        translated = translate_source_item(source, item, provider=provider)
+        translated = translate_source_item_with_fallback(source, item, preferred_provider="gemini")
         if translated is None:
             db_set_pending_status(row_id, "rejected")
             db_add_seen(source["key"], item)
@@ -2152,8 +2179,7 @@ def build_forwarded_telegram_item(message, sender_id):
             continue
         unique_media_ids.append(file_id)
         normalized_media.append({"type": media_type, "file_id": file_id})
-    if not normalized_media:
-        raise ValueError("این پیام عکس، ویدیو یا GIF قابل‌قبولی ندارد. لطفاً رسانه را همراه کپشن فوروارد کن.")
+    # متن ساده فورواردشده هم ورودی معتبر است؛ وجود رسانه الزامی نیست.
 
     origin = message.get("forward_origin") or {}
     origin_chat = {}
@@ -2193,6 +2219,26 @@ def build_forwarded_telegram_item(message, sender_id):
     }
 
 
+def is_forwarded_telegram_message(message):
+    """تشخیص پیام فورواردشده در Bot API جدید و قدیمی."""
+    return bool(
+        message.get("forward_origin") or message.get("forward_from") or
+        message.get("forward_from_chat") or message.get("forward_sender_name")
+    )
+
+
+def extract_supported_url(text_value):
+    """اولین URL پشتیبانی‌شده را از متن یا کپشن پیدا می‌کند."""
+    for candidate in re.findall(r"https?://[^\s<>]+", text_value or "", flags=re.I):
+        candidate = candidate.rstrip(".,!?،؛:)]}»\"'")
+        try:
+            parse_supported_post_url(candidate)
+            return candidate
+        except ValueError:
+            continue
+    return None
+
+
 def process_forwarded_telegram(item, provider="gemini", review_chat_id=None):
     source = _source_for_key("direct_telegram_forward")
     review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
@@ -2202,7 +2248,7 @@ def process_forwarded_telegram(item, provider="gemini", review_chat_id=None):
     if row_id is None:
         return 0
     try:
-        translated = translate_source_item(source, item, provider=provider)
+        translated = translate_source_item_with_fallback(source, item, preferred_provider="gemini")
         if translated is None:
             db_set_pending_status(row_id, "rejected")
             db_add_seen(source["key"], item)
@@ -2243,11 +2289,11 @@ def _source_for_key(source_key):
     source = next((x for x in NEWS_SOURCES if x["key"] == source_key), None)
     if source_key == "direct_telegram_forward":
         return {"key": source_key, "name": "پیام فورواردشده تلگرام", "account": "Telegram",
-                "heading": "📨 پست منتخب ناکاماایران", "hashtags": "#ناکاما_ایران #انیمه #وان_پیس"}
+                "heading": "✨ پیشنهادی ناکاماایران", "hashtags": "#ناکاما_ایران #انیمه #وان_پیس"}
     if source is None and source_key.startswith("direct_"):
         account = source_key[len("direct_"):]
         source = {"key": source_key, "name": f"پست مستقیم از @{account}", "account": account,
-                  "heading": "📰 پست منتخب ناکاماایران", "hashtags": "#ناکاما_ایران #اخبار #انیمه #فیلم_و_سریال"}
+                  "heading": "✨ پیشنهادی ناکاماایران", "hashtags": "#ناکاما_ایران #اخبار #انیمه #فیلم_و_سریال"}
     return source
 
 
@@ -2792,7 +2838,7 @@ def handle_telegram_updates():
                     show_home(chat_id)
                     continue
 
-                # دریافت پیام فورواردشده تلگرام؛ متن/کپشن و file_id عکس نگه داشته می‌شود.
+                # سازگاری با حالت قدیمیِ انتخاب فوروارد؛ مسیر خودکار پایین‌تر هم فعال است.
                 if db_get_state(f"forward_telegram_wait_{sender_id}", "") == "1":
                     try:
                         forwarded_item = build_forwarded_telegram_item(message, sender_id)
@@ -2807,7 +2853,7 @@ def handle_telegram_updates():
                            reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
                     continue
 
-                # دریافت لینک منتخب؛ پس از دریافت، انتخاب موتور هوش مصنوعی نمایش داده می‌شود.
+                # سازگاری با حالت قدیمیِ انتخاب لینک؛ لینک‌های ارسالی در مسیر خودکار هم پردازش می‌شوند.
                 if db_get_state(f"direct_link_wait_{sender_id}", "") == "1" and text_value:
                     try:
                         parse_supported_post_url(text_value)
@@ -2835,6 +2881,33 @@ def handle_telegram_updates():
                         tg("sendMessage", chat_id=chat_id, text="❌ هنگام اصلاح/انتشار خطایی رخ داد.", reply_markup=home_keyboard())
                     continue
 
+                # ورودی خودکار: هر پیام فورواردشده (متنی یا دارای رسانه) بدون زدن دکمه پردازش می‌شود.
+                if is_forwarded_telegram_message(message):
+                    try:
+                        forwarded_item = build_forwarded_telegram_item(message, sender_id)
+                        tg("sendMessage", chat_id=chat_id, text="⏳ پیام فورواردشده دریافت شد؛ در حال ساخت پست؛ ترتیب هوش مصنوعی: Gemini، سپس Groq و Cloudflare...")
+                        count = process_forwarded_telegram(forwarded_item, provider="gemini", review_chat_id=chat_id)
+                        result_text = "📝 پست پیشنهادی برای بازبینی آماده شد." if count else "ℹ️ این پیام قبلاً پردازش شده یا محتوای قابل‌استفاده‌ای نداشت."
+                        tg("sendMessage", chat_id=chat_id, text=result_text, reply_markup=home_keyboard())
+                    except Exception as ex:
+                        print(f"[AUTO FORWARDED TELEGRAM ERROR] {ex}", flush=True)
+                        tg("sendMessage", chat_id=chat_id, text=f"❌ پردازش پیام فورواردشده ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
+                    continue
+
+                # هر لینک پشتیبانی‌شده‌ای که ادمین بفرستد، بدون ورود به حالت/منوی انتخاب پردازش می‌شود.
+                incoming_text = (message.get("text") or message.get("caption") or "").strip()
+                direct_url = extract_supported_url(incoming_text)
+                if direct_url:
+                    try:
+                        tg("sendMessage", chat_id=chat_id, text="⏳ لینک دریافت شد؛ در حال ساخت پست پیشنهادی؛ ترتیب هوش مصنوعی: Gemini، سپس Groq و Cloudflare...")
+                        count = process_direct_post(direct_url, provider="gemini", review_chat_id=chat_id)
+                        result_text = "📝 پست پیشنهادی برای بازبینی آماده شد." if count else "ℹ️ این لینک قبلاً پردازش شده یا محتوای قابل‌تأییدی نداشت."
+                        tg("sendMessage", chat_id=chat_id, text=result_text, reply_markup=home_keyboard())
+                    except Exception as ex:
+                        print(f"[AUTO DIRECT LINK ERROR] {direct_url}: {ex}", flush=True)
+                        tg("sendMessage", chat_id=chat_id, text=f"❌ پردازش لینک ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
+                    continue
+
                 if text_value.startswith("/"):
                     command = text_value.split()[0].split("@")[0].lower()
                     if command in command_sources:
@@ -2860,7 +2933,7 @@ def handle_telegram_updates():
 
                 if re.search(r"https?://", text_value, re.I):
                     tg("sendMessage", chat_id=chat_id,
-                       text="برای تبدیل لینک به پست، از دکمه «🔗 پست با لینک منتخب» در صفحه اصلی استفاده کن.",
+                       text="این لینک در حال حاضر پشتیبانی نمی‌شود. لینک عمومی X، Instagram یا YouTube را مستقیم بفرست؛ پیام تلگرام را هم مستقیم فوروارد کن.",
                        reply_markup=home_keyboard())
             time.sleep(1)
         except Exception as ex:
