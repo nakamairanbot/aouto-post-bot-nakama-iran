@@ -31,6 +31,9 @@ except ImportError:
 # اطلاعات حساس فقط در Environment Variables هاست قرار بگیرند.
 TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 GEMINI_KEY = os.environ.get("GEMINI_KEY", "").strip()
+GROQ_KEY = os.environ.get("GROQ_KEY", "").strip()
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 SAMBANOVA_API_KEY = os.environ.get("SAMBANOVA_API_KEY", "").strip()
 SAMBANOVA_MODEL = os.environ.get("SAMBANOVA_MODEL", "gemma-4-31B-it").strip()
 SAMBANOVA_URL = "https://api.sambanova.ai/v1/chat/completions"
@@ -53,8 +56,8 @@ TIMEZONE = "Asia/Tehran"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
 
 # حساب X در هر بار اجرا از تنظیمات دسته خبری تعیین می‌شود.
-# مقدار اولیه فقط برای توابع مشترک و فکت وان‌پیس است.
-X_ACCOUNT = "pewpiece"
+# مقدار اولیه؛ هنگام پردازش هر دسته با حساب همان منبع جایگزین می‌شود.
+X_ACCOUNT = "TheWillOfMarco"
 # چند نمونه عمومی RSSHub؛ اگر یکی در دسترس نبود، بعدی امتحان می‌شود.
 # این‌ها فقط آینه‌های یک منبع‌اند؛ تنها حساب خبری همان X_ACCOUNT است.
 RSSHUB_INSTANCES = [
@@ -653,6 +656,9 @@ MAX_ITEMS_PER_SOURCE = 1
 GEMINI_MAX_ATTEMPTS = 2
 GEMINI_MIN_REQUEST_INTERVAL = 15  # سقف ۵ درخواست در دقیقه؛ حاشیه امن
 GEMINI_429_COOLDOWN_SECONDS = 300  # فقط در خطای نامشخص؛ RPM/RPD جداگانه تشخیص داده می‌شوند
+GROQ_MIN_REQUEST_INTERVAL = 3
+GROQ_LAST_REQUEST_AT = 0.0
+GROQ_REQUEST_LOCK = threading.Lock()
 SAMBANOVA_MIN_REQUEST_INTERVAL = 3
 SAMBANOVA_LAST_REQUEST_AT = 0.0
 SAMBANOVA_REQUEST_LOCK = threading.Lock()
@@ -1129,6 +1135,57 @@ def gemini_request(payload):
     return _extract_gemini_text(response)
 
 
+def groq_request(prompt):
+    """ارسال درخواست متنی به Groq از طریق API سازگار با OpenAI."""
+    global GROQ_LAST_REQUEST_AT
+    if not GROQ_KEY:
+        raise RuntimeError("GROQ_KEY در Environment Variables تنظیم نشده است.")
+
+    pause_until = float(db_get_state("groq_pause_until", "0") or 0)
+    if pause_until > time.time():
+        remaining = int(pause_until - time.time())
+        raise AIQuotaError(f"Groq موقتاً متوقف است؛ حدود {remaining // 60 + 1} دقیقه دیگر.")
+
+    with GROQ_REQUEST_LOCK:
+        wait_for = GROQ_MIN_REQUEST_INTERVAL - (time.monotonic() - GROQ_LAST_REQUEST_AT)
+        if wait_for > 0:
+            time.sleep(wait_for)
+        GROQ_LAST_REQUEST_AT = time.monotonic()
+        response = requests.post(
+            GROQ_URL,
+            headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
+            json={
+                "model": GROQ_MODEL,
+                "messages": [
+                    {"role": "system", "content": "Follow the user's requested output format exactly. Return only the requested content; do not add markdown fences or unrelated fields."},
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0.2,
+                "max_completion_tokens": 2048,
+                "stream": False,
+            },
+            timeout=(15, 120),
+        )
+
+    if response.status_code == 429:
+        retry_after = _retry_after_seconds(response) or 60
+        db_set_state("groq_pause_until", str(time.time() + retry_after))
+        raise AIQuotaError(f"Groq HTTP 429؛ تا {retry_after} ثانیه مکث. {response.text[:220]}")
+    if response.status_code in (500, 502, 503, 504):
+        raise RuntimeError(f"Groq موقتاً در دسترس نیست (HTTP {response.status_code}): {response.text[:300]}")
+    if not response.ok:
+        raise RuntimeError(f"Groq HTTP {response.status_code}: {response.text[:500]}")
+
+    data = response.json()
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError(f"Groq پاسخ متنی قابل‌استفاده‌ای برنگرداند: {json.dumps(data, ensure_ascii=False)[:500]}")
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("Groq پاسخ خالی برگرداند.")
+    return content.strip()
+
+
 def sambanova_request(prompt):
     """درخواست مستقل SambaNova از طریق API سازگار با OpenAI."""
     global SAMBANOVA_LAST_REQUEST_AT
@@ -1335,7 +1392,9 @@ def translate_source_item(source, item, provider="gemini"):
 خروجی فقط یک JSON معتبر و بدون Markdown باشد:
 {{"title":"تیتر فارسی دقیق و جذاب","summary":"متن خبری روان و وفادار به منبع"}}
 """.strip()
-    if provider == "sambanova":
+    if provider == "groq":
+        raw = groq_request(prompt)
+    elif provider == "sambanova":
         raw = sambanova_request(prompt)
     elif provider == "cloudflare":
         raw = cloudflare_request(prompt)
@@ -1692,227 +1751,6 @@ def process_source(source, provider="gemini", review_chat_id=None):
 
 
 
-def translate_onepiece_fact(item, provider="gemini"):
-    """Turn one randomly selected source post into a concise, source-grounded One Piece fact."""
-    prompt = f"""
-تو نویسنده بخش «فکت وان‌پیس» کانال ناکاما ایران هستی.
-از اطلاعات همین پست، فقط در صورتی که یک نکته مشخص و قابل‌استناد درباره One Piece وجود دارد، یک فکت جذاب و مستقل بساز.
-عنوان منبع: {item.get('title', '')}
-متن منبع: {item.get('description', '')}
-
-قواعد:
-- خروجی باید یک فکت واقعی و مشخص درباره مانگا، انیمه، شخصیت‌ها، جهان داستان، تولید یا سازندگان One Piece باشد.
-- فقط از اطلاعات صریح منبع استفاده کن؛ هیچ جزئیات، عدد، تاریخ، رابطه، نقل‌قول یا پشت‌صحنه‌ای را حدس نزن.
-- متن را به فارسی طبیعی و روان بنویس؛ نام رسمی شخصیت‌ها و آثار را با املای انگلیسی حفظ کن.
-- تیتر کوتاه و کنجکاوی‌برانگیز باشد، اما گمراه‌کننده یا اغراق‌آمیز نباشد.
-- توضیح فکت حداقل دو جمله مرتبط باشد، اگر منبع به اندازه کافی اطلاعات دارد. در غیر این صورت فقط اطلاعات قطعی را بنویس.
-- اسپویلر مهم داستانی را در تیتر لو نده؛ اگر خود منبع حاوی اسپویلر مهم است، در ابتدای متن هشدار «⚠️ هشدار اسپویلر» بگذار.
-- فقط ۱ تا ۳ ایموجی مرتبط و طبیعی استفاده کن. هشتگ، منبع‌نویسی و مقدمه کلیشه‌ای ننویس.
-- اگر متن منبع فکت مشخص و قابل‌تأییدی درباره One Piece ندارد، دقیقاً NO_VERIFIED_NEWS برگردان.
-
-فقط JSON معتبر و بدون Markdown:
-{{"title":"تیتر فکت","summary":"توضیح فکت"}}
-""".strip()
-    if provider == "sambanova":
-        raw = sambanova_request(prompt)
-    elif provider == "cloudflare":
-        raw = cloudflare_request(prompt)
-    elif provider == "gemini":
-        if not GEMINI_KEY:
-            raise RuntimeError("GEMINI_KEY تنظیم نشده است.")
-        payload = {"contents": [{"parts": [{"text": prompt}]}],
-                   "generationConfig": {"temperature": 0.25, "maxOutputTokens": 1500,
-                                        "responseMimeType": "application/json"}}
-        raw = gemini_request(payload)
-    else:
-        raise ValueError("ارائه‌دهنده هوش مصنوعی ناشناخته است.")
-    parsed = _parse_news_json(raw)
-    if "NO_VERIFIED_NEWS" in raw or parsed is None:
-        return None
-    return parsed
-
-
-def fetch_pewpiece_from_fxtwitter_api(max_pages=3):
-    """Fetch recent Pewpiece timeline pages from the documented FxTwitter API."""
-    base_url = "https://api.fxtwitter.com/2/profile/pewpiece/statuses"
-    cursor = None
-    results = []
-    for page in range(max_pages):
-        params = {"count": 100, "with_replies": "false"}
-        if cursor:
-            params["cursor"] = cursor
-        response = requests.get(
-            base_url,
-            params=params,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; NakamaIranNewsBot/1.0)",
-                     "Accept": "application/json"},
-            timeout=(15, 45),
-        )
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, dict) or data.get("code") not in (1, 200):
-            raise RuntimeError(f"FxTwitter API پاسخ معتبر نداد: {str(data)[:300]}")
-        statuses = data.get("results") or []
-        for status in statuses:
-            if not isinstance(status, dict) or status.get("type") == "tombstone":
-                continue
-            text_value = clean_html(str(status.get("text") or ""))
-            link = str(status.get("url") or "").strip()
-            created = status.get("created_at") or status.get("createdAt")
-            if not link and status.get("id"):
-                link = f"https://x.com/pewpiece/status/{status['id']}"
-            if not text_value or not link or not created:
-                continue
-            media = status.get("media") or {}
-            image_urls = []
-            for photo in media.get("photos") or []:
-                if isinstance(photo, dict) and photo.get("url"):
-                    image_urls.append(photo["url"])
-            video_url = ""
-            for video in media.get("videos") or []:
-                if not isinstance(video, dict):
-                    continue
-                for fmt in sorted(video.get("formats") or [], key=lambda x: x.get("bitrate", 0), reverse=True):
-                    if fmt.get("container") == "mp4" and fmt.get("url"):
-                        video_url = fmt["url"]
-                        break
-                if video_url:
-                    break
-            results.append({
-                "title": text_value[:500],
-                "description": text_value[:3000],
-                "link": link,
-                "published": str(created),
-                "source": "X @pewpiece",
-                "image_urls": image_urls[:10],
-                "video_url": video_url,
-            })
-        cursor_data = data.get("cursor") or {}
-        next_cursor = cursor_data.get("bottom")
-        if not statuses or not next_cursor or next_cursor == cursor:
-            break
-        cursor = next_cursor
-    results.sort(key=lambda item: item.get("published", ""), reverse=True)
-    return results
-
-
-def process_onepiece_fact(provider="gemini", review_chat_id=None):
-    """Choose a random publication date from available unseen Pewpiece posts, then a random post on that date."""
-    source = _source_for_key("onepiece_fact")
-    items = []
-    try:
-        items = fetch_pewpiece_from_fxtwitter_api(max_pages=3)
-        print(f"[ONEPIECE FACT] FxTwitter API returned {len(items)} Pewpiece post(s)", flush=True)
-    except Exception as api_error:
-        print(f"[ONEPIECE FACT] FxTwitter API unavailable: {api_error}; trying RSS alternatives", flush=True)
-        # فید FxEmbed رسمی؛ از دامنه جایگزین همان پروژه هم استفاده می‌کنیم.
-        for feed_url in (
-            "https://fxtwitter.com/pewpiece/feed.xml?count=100&with_replies=0",
-            "https://fixupx.com/pewpiece/feed.xml?count=100&with_replies=0",
-        ):
-            try:
-                items = fetch_news_from_feed(feed_url) or []
-                if items:
-                    print(f"[ONEPIECE FACT] FxEmbed RSS returned {len(items)} Pewpiece post(s)", flush=True)
-                    break
-            except Exception as feed_error:
-                print(f"[ONEPIECE FACT] FxEmbed RSS failed: {feed_error}", flush=True)
-        if not items:
-            # Public Nitter-compatible instances are independent of FxEmbed/RSSHub.
-            # Their availability can change, so try each one and continue on failure.
-            print("[ONEPIECE FACT] FxEmbed unavailable/empty; trying Nitter mirrors", flush=True)
-            nitter_feeds = (
-                "https://nitter.mie.foundation/pewpiece/rss",
-                "https://nitter.netbub.com/pewpiece/rss",
-            )
-            for feed_url in nitter_feeds:
-                try:
-                    mirror_items = fetch_news_from_feed(feed_url) or []
-                    # Reject HTML challenge/error pages parsed as empty or malformed feeds.
-                    mirror_items = [x for x in mirror_items if x.get("link") and x.get("description")]
-                    if mirror_items:
-                        items = mirror_items
-                        print(f"[ONEPIECE FACT] Nitter mirror returned {len(items)} Pewpiece post(s): {feed_url}", flush=True)
-                        break
-                except Exception as mirror_error:
-                    print(f"[ONEPIECE FACT] Nitter mirror failed ({feed_url}): {mirror_error}", flush=True)
-
-        if not items:
-            print("[ONEPIECE FACT] Nitter mirrors unavailable/empty; trying RSSHub fallback", flush=True)
-            items = fetch_source_news(
-                {"account": "pewpiece"},
-                route_params="count=100&includeReplies=0&includeRts=0",
-            ) or []
-    print(f"[ONEPIECE FACT] fetched {len(items)} Pewpiece post(s) for random-date selection", flush=True)
-    candidates_by_date = {}
-    for item in items:
-        if (not item.get("link") or not item.get("description")
-                or db_is_seen_or_pending(source["key"], item["link"])):
-            continue
-        published = parse_feed_date(item.get("published"))
-        if not published:
-            continue
-        # تاریخ بر اساس منطقه زمانی کانال (تهران) انتخاب می‌شود.
-        date_key = published.astimezone(ZoneInfo(TIMEZONE)).date().isoformat()
-        candidates_by_date.setdefault(date_key, []).append(item)
-    if not candidates_by_date:
-        print("[ONEPIECE FACT] no unseen dated Pewpiece posts available in the fetched feed", flush=True)
-        return 0
-
-    selected_date = random.choice(list(candidates_by_date.keys()))
-    candidates = candidates_by_date[selected_date]
-    random.shuffle(candidates)
-    print(f"[ONEPIECE FACT] randomly selected date: {selected_date} ({len(candidates)} unseen post(s))", flush=True)
-    review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
-    if not review_chat:
-        raise RuntimeError("برای دریافت فکت بازبینی، REVIEW_CHAT_ID یا ADMIN_USER_IDS باید تنظیم باشد.")
-
-    last_error = None
-    for item in candidates:
-        row_id = db_claim_news(source, item, review_chat)
-        if row_id is None:
-            continue
-        try:
-            translated = translate_onepiece_fact(item, provider=provider)
-            if translated is None:
-                db_set_pending_status(row_id, "rejected")
-                db_add_seen(source["key"], item)
-                last_error = "پست تصادفی انتخاب‌شده فکت قابل‌تأییدی نداشت."
-                continue
-            if not db_complete_claim(row_id, translated["title"], translated["summary"]):
-                raise RuntimeError("رزرو فکت پیش از تکمیل از دست رفت.")
-            review_text = review_message_text(source, item, translated["title"], translated["summary"])
-            keyboard = {"inline_keyboard": [
-                [{"text": "✅ تأیید و انتشار", "callback_data": f"approve_news:{row_id}"},
-                 {"text": "❌ رد فکت", "callback_data": f"reject_news:{row_id}"}],
-                [{"text": "✏️ اصلاح متن", "callback_data": f"edit_news:{row_id}"}],
-                [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
-            ]}
-            sent = tg("sendMessage", chat_id=review_chat, text=review_text,
-                      parse_mode="HTML", reply_markup=keyboard,
-                      link_preview_options={"is_disabled": True})
-            if not sent or not sent.get("ok"):
-                db_set_pending_status(row_id, "review_error")
-                raise RuntimeError("ارسال فکت برای بازبینی ناموفق بود.")
-            with db_connect() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("UPDATE news_pending SET review_chat_id=%s, review_message_id=%s WHERE id=%s",
-                                (str(review_chat), sent["result"]["message_id"], row_id))
-                conn.commit()
-            print(f"[ONEPIECE FACT] selected post from {selected_date}: {item['link']}", flush=True)
-            return 1
-        except AIQuotaError:
-            db_set_pending_status(row_id, "failed")
-            raise
-        except Exception:
-            try:
-                db_set_pending_status(row_id, "failed")
-            except Exception:
-                pass
-            raise
-    if last_error:
-        print(f"[ONEPIECE FACT] {last_error}", flush=True)
-    return 0
 
 
 def build_forwarded_telegram_item(message, sender_id):
@@ -2033,9 +1871,6 @@ def process_forwarded_telegram(item, provider="gemini", review_chat_id=None):
 
 def _source_for_key(source_key):
     source = next((x for x in NEWS_SOURCES if x["key"] == source_key), None)
-    if source_key == "onepiece_fact":
-        return {"key": "onepiece_fact", "name": "فکت وان‌پیس", "account": "pewpiece",
-                "heading": "🏴‍☠️ فکت وان‌پیس", "hashtags": "#ناکاما_ایران #فکت_وان_پیس #وان_پیس #OnePiece"}
     if source_key == "direct_telegram_forward":
         return {"key": source_key, "name": "پیام فورواردشده تلگرام", "account": "Telegram",
                 "heading": "📨 پست منتخب ناکاماایران", "hashtags": "#ناکاما_ایران #انیمه #وان_پیس"}
@@ -2122,6 +1957,7 @@ def reject_pending_news(row_id, callback_query):
 def ai_choice_keyboard(source_key):
     return {"inline_keyboard": [
         [{"text": "✨ Gemini", "callback_data": f"ai:gemini:{source_key}"}],
+        [{"text": "🧠 Groq", "callback_data": f"ai:groq:{source_key}"}],
         [{"text": "⚡ SambaNova", "callback_data": f"ai:sambanova:{source_key}"}],
         [{"text": "☁️ Cloudflare AI", "callback_data": f"ai:cloudflare:{source_key}"}],
         [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
@@ -2131,6 +1967,7 @@ def ai_choice_keyboard(source_key):
 def direct_ai_choice_keyboard():
     return {"inline_keyboard": [
         [{"text": "✨ Gemini (اصلی)", "callback_data": "direct_ai:gemini"}],
+        [{"text": "🧠 Groq", "callback_data": "direct_ai:groq"}],
         [{"text": "⚡ SambaNova", "callback_data": "direct_ai:sambanova"}],
         [{"text": "☁️ Cloudflare AI", "callback_data": "direct_ai:cloudflare"}],
         [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
@@ -2204,6 +2041,8 @@ def generate_poll_question(article, provider="gemini"):
         if not GEMINI_KEY:
             raise RuntimeError("GEMINI_KEY تنظیم نشده است.")
         raw = gemini_request({"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1024, "responseMimeType": "application/json"}})
+    elif provider == "groq":
+        raw = groq_request(prompt)
     elif provider == "sambanova":
         raw = sambanova_request(prompt)
     elif provider == "cloudflare":
@@ -2233,6 +2072,7 @@ def poll_source_keyboard():
 def poll_ai_keyboard(source_key):
     return {"inline_keyboard": [
         [{"text": "✨ Gemini (اصلی)", "callback_data": f"pollai:gemini:{source_key}"}],
+        [{"text": "🧠 Groq", "callback_data": f"pollai:groq:{source_key}"}],
         [{"text": "⚡ SambaNova", "callback_data": f"pollai:sambanova:{source_key}"}],
         [{"text": "☁️ Cloudflare AI", "callback_data": f"pollai:cloudflare:{source_key}"}],
         [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
@@ -2258,6 +2098,7 @@ def publish_quiz_poll(poll):
 def forwarded_ai_choice_keyboard():
     return {"inline_keyboard": [
         [{"text": "✨ Gemini (اصلی)", "callback_data": "forward_ai:gemini"}],
+        [{"text": "🧠 Groq", "callback_data": "forward_ai:groq"}],
         [{"text": "⚡ SambaNova", "callback_data": "forward_ai:sambanova"}],
         [{"text": "☁️ Cloudflare AI", "callback_data": "forward_ai:cloudflare"}],
         [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
@@ -2269,7 +2110,6 @@ def home_keyboard():
         [{"text": "🏴‍☠️ اخبار وان‌پیس", "callback_data": "source:onepiece"}],
         [{"text": "🎌 اخبار انیمه", "callback_data": "source:anime"}],
         [{"text": "🎬 اخبار هالیوود", "callback_data": "source:hollywood"}],
-        [{"text": "🏴‍☠️ ساخت فکت تصادفی وان‌پیس", "callback_data": "onepiece_fact"}],
         [{"text": "🔗 پست با لینک منتخب", "callback_data": "direct_link"}],
         [{"text": "📨 فوروارد پیام تلگرام", "callback_data": "forward_telegram"}],
         [{"text": "📊 ساخت نظرسنجی انیمه", "callback_data": "make_poll"}],
@@ -2380,7 +2220,7 @@ def handle_telegram_updates():
                             tg("sendMessage", chat_id=chat_id, text=f"🤖 مقاله از {POLL_FEEDS[source_key]['name']} دریافت می‌شود. هوش مصنوعی را انتخاب کن:", reply_markup=poll_ai_keyboard(source_key))
                     elif data_value.startswith("pollai:"):
                         parts = data_value.split(":", 2)
-                        if len(parts) != 3 or parts[1] not in ("gemini", "sambanova", "cloudflare") or parts[2] not in POLL_FEEDS:
+                        if len(parts) != 3 or parts[1] not in ("gemini", "groq", "sambanova", "cloudflare") or parts[2] not in POLL_FEEDS:
                             tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="انتخاب نامعتبر است.", show_alert=True)
                         else:
                             provider, source_key = parts[1], parts[2]
@@ -2421,34 +2261,6 @@ def handle_telegram_updates():
                     elif data_value == "today_pending":
                         tg("answerCallbackQuery", callback_query_id=callback_query["id"])
                         show_today_pending(chat_id)
-                    elif data_value == "onepiece_fact":
-                        tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="در حال انتخاب تصادفی یک پست برای ساخت فکت...")
-                        try:
-                            tg("sendMessage", chat_id=chat_id, text="🏴‍☠️ برای ساخت فکت تصادفی از پست‌های در دسترس @pewpiece آماده‌ام...")
-                            # انتخاب موتور پیش از پردازش؛ مثل سایر مسیرها
-                            tg("sendMessage", chat_id=chat_id, text="🤖 موتور هوش مصنوعی را انتخاب کن:",
-                               reply_markup={"inline_keyboard": [
-                                   [{"text": "✨ Gemini (اصلی)", "callback_data": "fact_ai:gemini"}],
-                                   [{"text": "⚡ SambaNova", "callback_data": "fact_ai:sambanova"}],
-                                   [{"text": "☁️ Cloudflare AI", "callback_data": "fact_ai:cloudflare"}],
-                                   [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
-                               ]})
-                        except Exception as ex:
-                            tg("sendMessage", chat_id=chat_id, text=f"❌ خطا: {str(ex)[:200]}", reply_markup=home_keyboard())
-                    elif data_value.startswith("fact_ai:"):
-                        provider = data_value.split(":", 1)[1]
-                        if provider not in ("gemini", "sambanova", "cloudflare"):
-                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="موتور نامعتبر است.", show_alert=True)
-                        else:
-                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text=f"در حال ساخت فکت با {provider}...")
-                            try:
-                                count = process_onepiece_fact(provider=provider, review_chat_id=chat_id)
-                                tg("sendMessage", chat_id=chat_id,
-                                   text="📝 فکت برای بازبینی آماده شد." if count else "ℹ️ فکت تازه و قابل‌تأییدی پیدا نشد؛ دوباره بعداً امتحان کن.",
-                                   reply_markup=home_keyboard())
-                            except Exception as ex:
-                                print(f"[ONEPIECE FACT ERROR] {provider}: {ex}", flush=True)
-                                tg("sendMessage", chat_id=chat_id, text=f"❌ ساخت فکت ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
                     elif data_value == "forward_telegram":
                         db_set_state(f"forward_telegram_wait_{sender_id}", "1")
                         db_set_state(f"forward_telegram_payload_{sender_id}", "")
@@ -2459,7 +2271,7 @@ def handle_telegram_updates():
                     elif data_value.startswith("forward_ai:"):
                         provider = data_value.split(":", 1)[1]
                         raw_item = db_get_state(f"forward_telegram_payload_{sender_id}", "")
-                        if provider not in ("gemini", "sambanova", "cloudflare") or not raw_item:
+                        if provider not in ("gemini", "groq", "sambanova", "cloudflare") or not raw_item:
                             tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="پیام فورواردشده پیدا نشد؛ دوباره از پنل شروع کن.", show_alert=True)
                         else:
                             tg("answerCallbackQuery", callback_query_id=callback_query["id"], text=f"در حال پردازش با {provider}...")
@@ -2480,7 +2292,7 @@ def handle_telegram_updates():
                            reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
                     elif data_value.startswith("direct_ai:"):
                         provider = data_value.split(":", 1)[1]
-                        if provider not in ("gemini", "sambanova", "cloudflare"):
+                        if provider not in ("gemini", "groq", "sambanova", "cloudflare"):
                             tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="موتور نامعتبر است.", show_alert=True)
                         else:
                             saved_link = db_get_state(f"direct_link_value_{sender_id}", "")
@@ -2504,7 +2316,7 @@ def handle_telegram_updates():
                             show_ai_choice(chat_id, source, msg)
                     elif data_value.startswith("ai:"):
                         parts = data_value.split(":", 2)
-                        if len(parts) == 3 and parts[1] in ("gemini", "sambanova", "cloudflare"):
+                        if len(parts) == 3 and parts[1] in ("gemini", "groq", "sambanova", "cloudflare"):
                             provider, key = parts[1], parts[2]
                             source = next((x for x in NEWS_SOURCES if x["key"] == key), None)
                             tg("answerCallbackQuery", callback_query_id=callback_query["id"], text=f"در حال اجرا با {provider}...")
@@ -2652,13 +2464,13 @@ def start_web_server():
 def main():
     if not TOKEN:
         raise RuntimeError("BOT_TOKEN در Environment Variables تنظیم نشده است.")
-    if not any([GEMINI_KEY, SAMBANOVA_API_KEY, (CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID)]):
-        raise RuntimeError("حداقل یک ارائه‌دهنده هوش مصنوعی باید تنظیم شود: Gemini، SambaNova یا هر دو متغیر Cloudflare.")
+    if not any([GEMINI_KEY, GROQ_KEY, SAMBANOVA_API_KEY, (CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID)]):
+        raise RuntimeError("حداقل یک ارائه‌دهنده هوش مصنوعی باید تنظیم شود: Gemini، Groq، SambaNova یا هر دو متغیر Cloudflare.")
 
     db_init()
     start_web_server()
     print("ربات خبری ناکاما ایران روشن شد؛ فقط قابلیت‌های خبری و هوش مصنوعی فعال‌اند.", flush=True)
-    print("پنل شیشه‌ای با انتخاب Gemini/SambaNova/Cloudflare Workers AI؛ فقط یک خبرِ امروز در هر درخواست و انتشار با تأیید ادمین.", flush=True)
+    print("پنل مدیریت با انتخاب Gemini/Groq/SambaNova/Cloudflare Workers AI؛ فقط یک خبرِ امروز در هر درخواست و انتشار با تأیید ادمین.", flush=True)
 
     threading.Thread(target=handle_telegram_updates, daemon=True).start()
 
