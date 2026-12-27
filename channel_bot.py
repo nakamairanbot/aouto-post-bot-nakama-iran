@@ -1250,7 +1250,7 @@ def _next_pacific_midnight_seconds():
     return max(60, int((reset - now).total_seconds()))
 
 
-def _gemini_request_with_key(payload, api_key, key_label):
+def _gemini_request_with_key(payload, api_key, key_label, max_attempts=None):
     """درخواست مقاوم‌تر با یک کلید مشخص Gemini."""
     global GEMINI_LAST_REQUEST_AT
     pause_state_key = f"gemini_pause_until_{key_label}"
@@ -1261,9 +1261,10 @@ def _gemini_request_with_key(payload, api_key, key_label):
         raise AIQuotaError(f"Gemini موقتاً متوقف است؛ حدود {remaining // 60 + 1} دقیقه دیگر.")
 
     response = None
+    attempts_limit = max(1, int(max_attempts or GEMINI_MAX_ATTEMPTS))
     transient_statuses = {500, 502, 503, 504}
     with GEMINI_REQUEST_LOCK:
-        for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
+        for attempt in range(1, attempts_limit + 1):
             wait_for = GEMINI_MIN_REQUEST_INTERVAL - (time.monotonic() - GEMINI_LAST_REQUEST_AT)
             if wait_for > 0:
                 time.sleep(wait_for)
@@ -1277,14 +1278,14 @@ def _gemini_request_with_key(payload, api_key, key_label):
                     timeout=(15, 90),
                 )
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as ex:
-                if attempt >= GEMINI_MAX_ATTEMPTS:
+                if attempt >= attempts_limit:
                     raise RuntimeError(
-                        f"Gemini پس از {GEMINI_MAX_ATTEMPTS} تلاش به‌دلیل اختلال شبکه/Timeout پاسخ نداد: {type(ex).__name__}"
+                        f"Gemini پس از {attempts_limit} تلاش به‌دلیل اختلال شبکه/Timeout پاسخ نداد: {type(ex).__name__}"
                     ) from ex
                 delay = min(GEMINI_RETRY_MAX_SECONDS, GEMINI_RETRY_BASE_SECONDS * (2 ** (attempt - 1)))
                 delay += random.uniform(0, 5)
                 print(
-                    f"[Gemini] خطای موقت شبکه ({type(ex).__name__})؛ تلاش {attempt + 1}/{GEMINI_MAX_ATTEMPTS} پس از {delay:.1f} ثانیه.",
+                    f"[Gemini] خطای موقت شبکه ({type(ex).__name__})؛ تلاش {attempt + 1}/{attempts_limit} پس از {delay:.1f} ثانیه.",
                     flush=True,
                 )
                 time.sleep(delay)
@@ -1311,7 +1312,7 @@ def _gemini_request_with_key(payload, api_key, key_label):
                 db_set_state(pause_state_key, str(time.time() + cooldown))
                 raise AIQuotaError(f"Gemini ({key_label}): {reason}؛ توقف {cooldown // 60} دقیقه‌ای. {detail[:220]}")
 
-            if response.status_code not in transient_statuses or attempt >= GEMINI_MAX_ATTEMPTS:
+            if response.status_code not in transient_statuses or attempt >= attempts_limit:
                 break
 
             retry_after = _retry_after_seconds(response)
@@ -1321,7 +1322,7 @@ def _gemini_request_with_key(payload, api_key, key_label):
             )
             delay = max(exponential_delay, retry_after or 0) + random.uniform(0, 5)
             print(
-                f"[Gemini] خطای موقت HTTP {response.status_code}؛ تلاش {attempt + 1}/{GEMINI_MAX_ATTEMPTS} پس از {delay:.1f} ثانیه.",
+                f"[Gemini] خطای موقت HTTP {response.status_code}؛ تلاش {attempt + 1}/{attempts_limit} پس از {delay:.1f} ثانیه.",
                 flush=True,
             )
             time.sleep(delay)
@@ -1329,7 +1330,7 @@ def _gemini_request_with_key(payload, api_key, key_label):
     return _extract_gemini_text(response)
 
 
-def gemini_request(payload):
+def gemini_request(payload, max_attempts=None):
     """ابتدا کلید اصلی را امتحان می‌کند؛ در صورت اتمام سهمیه، به کلید دوم می‌رود."""
     keys = [("key1", GEMINI_KEY), ("key2", GEMINI_KEY2)]
     available = [(label, key) for label, key in keys if key]
@@ -1341,7 +1342,7 @@ def gemini_request(payload):
         try:
             if index > 0:
                 print(f"[Gemini] کلید قبلی در دسترس نبود؛ استفاده از {label}.", flush=True)
-            return _gemini_request_with_key(payload, key, label)
+            return _gemini_request_with_key(payload, key, label, max_attempts=max_attempts)
         except AIQuotaError as ex:
             errors.append(str(ex))
             if index == len(available) - 1:
@@ -1631,7 +1632,7 @@ def translate_source_item(source, item, provider="gemini"):
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048, "responseMimeType": "application/json"},
         }
-        raw = gemini_request(payload)
+        raw = gemini_request(payload, max_attempts=item.get("gemini_max_attempts"))
     else:
         raise ValueError("ارائه‌دهنده هوش مصنوعی ناشناخته است.")
     # رد صریح مدل با خطای قالب JSON یکی نیست؛ این دو را جدا ثبت می‌کنیم.
@@ -1659,9 +1660,9 @@ def translate_source_item(source, item, provider="gemini"):
     return parsed
 
 
-def translate_source_item_with_fallback(source, item, preferred_provider="gemini"):
-    """ابتدا Gemini (با هر دو کلیدش)؛ در صورت خطای فنی Groq و سپس Cloudflare."""
-    providers = ["gemini", "groq", "cloudflare"]
+def translate_source_item_with_fallback(source, item, preferred_provider="gemini", providers=None):
+    """اجرای زنجیره موتورهای AI؛ ترتیب پیش‌فرض برای اخبار عادی Gemini، Groq و Cloudflare است."""
+    providers = list(providers or ["gemini", "groq", "cloudflare"])
     # این مسیر برای ورودی‌های خودکار است؛ ترتیب ثابت و مستقل از انتخاب‌های قدیمی منو می‌ماند.
     errors = []
     for provider in providers:
@@ -1683,7 +1684,7 @@ def translate_source_item_with_fallback(source, item, preferred_provider="gemini
         except Exception as ex:
             errors.append(f"{provider}: {str(ex)[:350]}")
             print(f"[AI AUTO FALLBACK] خطا در {provider}: {ex}", flush=True)
-    raise RuntimeError("همه موتورهای هوش مصنوعی ناموفق بودند. ترتیب تلاش: Gemini → Groq → Cloudflare. جزئیات: " + " | ".join(errors))
+    raise RuntimeError("همه موتورهای هوش مصنوعی ناموفق بودند. ترتیب تلاش: " + " → ".join(providers) + ". جزئیات: " + " | ".join(errors))
 
 
 def review_message_text(source, item, title, body):
@@ -1950,6 +1951,8 @@ def process_direct_post(post_url, provider="gemini", review_chat_id=None):
             raise RuntimeError("پست موردنظر در خروجی منبع پیدا نشد؛ لینک یا دسترسی عمومی آن را بررسی کن.")
     item["link"] = info["canonical"]
     item["title"] = item.get("title") or info["name"]
+    # در لینک‌های منتخب، Gemini فقط در انتهای زنجیره و با دو تلاش برای هر کلید اجرا می‌شود.
+    item["gemini_max_attempts"] = 2
     review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
     if not review_chat:
         raise RuntimeError("برای بازبینی خبر مستقیم، REVIEW_CHAT_ID یا ADMIN_USER_IDS تنظیم نشده است.")
@@ -1958,7 +1961,10 @@ def process_direct_post(post_url, provider="gemini", review_chat_id=None):
         print(f"[NEWS] لینک مستقیم قبلاً پردازش شده است: {item['link']}", flush=True)
         return 0
     try:
-        translated = translate_source_item_with_fallback(source, item, preferred_provider="gemini")
+        translated = translate_source_item_with_fallback(
+            source, item, preferred_provider="groq",
+            providers=["groq", "cloudflare", "gemini"],
+        )
         if translated is None:
             db_set_pending_status(row_id, "rejected")
             db_add_seen(source["key"], item)
@@ -2241,6 +2247,8 @@ def extract_supported_url(text_value):
 
 def process_forwarded_telegram(item, provider="gemini", review_chat_id=None):
     source = _source_for_key("direct_telegram_forward")
+    # ورودی‌های دستی/منتخب تلگرام نیز زنجیره سریع Groq → Cloudflare → Gemini را دارند.
+    item["gemini_max_attempts"] = 2
     review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
     if not review_chat:
         raise RuntimeError("برای دریافت پست بازبینی، REVIEW_CHAT_ID یا ADMIN_USER_IDS تنظیم نشده است.")
@@ -2248,7 +2256,10 @@ def process_forwarded_telegram(item, provider="gemini", review_chat_id=None):
     if row_id is None:
         return 0
     try:
-        translated = translate_source_item_with_fallback(source, item, preferred_provider="gemini")
+        translated = translate_source_item_with_fallback(
+            source, item, preferred_provider="groq",
+            providers=["groq", "cloudflare", "gemini"],
+        )
         if translated is None:
             db_set_pending_status(row_id, "rejected")
             db_add_seen(source["key"], item)
