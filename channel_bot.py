@@ -682,6 +682,7 @@ NEWS_SOURCES = [
         "key": "hollywood",
         "name": "فیلم و سریال",
         "account": "DiscussingFilm",
+        "accounts": ["DiscussingFilm", "movies_popcorn"],
         "heading": "🎬 اخبار فیلم و سریال",
         "hashtags": "#ناکاما_ایران #اخبار_فیلم_و_سریال #فیلم_و_سریال",
     },
@@ -689,6 +690,7 @@ NEWS_SOURCES = [
         "key": "onepiece",
         "name": "وان‌پیس",
         "account": "TheWillOfMarco",
+        "accounts": ["TheWillOfMarco", "pewpiece"],
         "heading": "🏴‍☠️ اخبار روز وان‌پیس",
         "hashtags": "#ناکاما_ایران #اخبار_وان_پیس #وان_پیس #OnePiece",
     },
@@ -696,6 +698,7 @@ NEWS_SOURCES = [
         "key": "anime",
         "name": "انیمه",
         "account": "animecorner_ac",
+        "accounts": ["animecorner_ac", "AnimexTwts"],
         "heading": "🎌 اخبار انیمه",
         "hashtags": "#ناکاما_ایران #اخبار_انیمه #انیمه",
     },
@@ -2175,12 +2178,37 @@ def reject_pending_news(row_id, callback_query):
     tg("sendMessage", chat_id=msg.get("chat", {}).get("id"), text=f"❌ خبر شماره {row_id} رد شد.", reply_markup=home_keyboard())
 
 
-def ai_choice_keyboard(source_key):
+def source_account_keyboard(source):
+    accounts = source.get("accounts") or [source["account"]]
+    rows = [[{"text": f"@{account}", "callback_data": f"account:{source['key']}:{account}"}]
+            for account in accounts]
+    rows.append([{"text": "🏠 صفحه اصلی", "callback_data": "home"}])
+    return {"inline_keyboard": rows}
+
+
+def show_source_account_choice(chat_id, source, message=None):
+    text_value = (
+        f"📡 <b>انتخاب منبع {e(source['name'])}</b>\n\n"
+        "خبرها از کدام اکانت X دریافت شوند؟"
+    )
+    if message:
+        tg("editMessageText", chat_id=chat_id, message_id=message.get("message_id"),
+           text=text_value, parse_mode="HTML", reply_markup=source_account_keyboard(source))
+    else:
+        tg("sendMessage", chat_id=chat_id, text=text_value, parse_mode="HTML",
+           reply_markup=source_account_keyboard(source))
+
+
+def ai_choice_keyboard(source):
+    source_key = source["key"]
+    account = source["account"]
+    suffix = f"{source_key}:{account}"
     return {"inline_keyboard": [
-        [{"text": "✨ Gemini", "callback_data": f"ai:gemini:{source_key}"}],
-        [{"text": "🧠 Groq", "callback_data": f"ai:groq:{source_key}"}],
-        [{"text": "⚡ SambaNova", "callback_data": f"ai:sambanova:{source_key}"}],
-        [{"text": "☁️ Cloudflare AI", "callback_data": f"ai:cloudflare:{source_key}"}],
+        [{"text": "✨ Gemini", "callback_data": f"ai:gemini:{suffix}"}],
+        [{"text": "🧠 Groq", "callback_data": f"ai:groq:{suffix}"}],
+        [{"text": "⚡ SambaNova", "callback_data": f"ai:sambanova:{suffix}"}],
+        [{"text": "☁️ Cloudflare AI", "callback_data": f"ai:cloudflare:{suffix}"}],
+        [{"text": "🔙 انتخاب منبع دیگر", "callback_data": f"source:{source_key}"}],
         [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
     ]}
 
@@ -2196,13 +2224,15 @@ def direct_ai_choice_keyboard():
 
 
 def show_ai_choice(chat_id, source, message=None):
-    text_value = f"🤖 <b>انتخاب هوش مصنوعی</b>\n\nبرای ساخت خبر {e(source['name'])} کدام مدل را استفاده کنیم؟"
+    text_value = (f"🤖 <b>انتخاب هوش مصنوعی</b>\n\n"
+                  f"منبع انتخاب‌شده: @{e(source['account'])}\n"
+                  f"برای ساخت خبر {e(source['name'])} کدام مدل را استفاده کنیم؟")
     if message:
         tg("editMessageText", chat_id=chat_id, message_id=message.get("message_id"),
-           text=text_value, parse_mode="HTML", reply_markup=ai_choice_keyboard(source["key"]))
+           text=text_value, parse_mode="HTML", reply_markup=ai_choice_keyboard(source))
     else:
         tg("sendMessage", chat_id=chat_id, text=text_value, parse_mode="HTML",
-           reply_markup=ai_choice_keyboard(source["key"]))
+           reply_markup=ai_choice_keyboard(source))
 
 
 POLL_FEEDS = {
@@ -2534,12 +2564,28 @@ def handle_telegram_updates():
                         source = next((x for x in NEWS_SOURCES if x["key"] == key), None)
                         tg("answerCallbackQuery", callback_query_id=callback_query["id"])
                         if source:
-                            show_ai_choice(chat_id, source, msg)
-                    elif data_value.startswith("ai:"):
+                            show_source_account_choice(chat_id, source, msg)
+                    elif data_value.startswith("account:"):
                         parts = data_value.split(":", 2)
-                        if len(parts) == 3 and parts[1] in ("gemini", "groq", "sambanova", "cloudflare"):
-                            provider, key = parts[1], parts[2]
-                            source = next((x for x in NEWS_SOURCES if x["key"] == key), None)
+                        source = next((x for x in NEWS_SOURCES if x["key"] == parts[1]), None) if len(parts) == 3 else None
+                        account = parts[2] if len(parts) == 3 else ""
+                        if source and account in (source.get("accounts") or [source["account"]]):
+                            selected_source = dict(source)
+                            selected_source["account"] = account
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"])
+                            show_ai_choice(chat_id, selected_source, msg)
+                        else:
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="منبع انتخاب‌شده معتبر نیست.", show_alert=True)
+                    elif data_value.startswith("ai:"):
+                        parts = data_value.split(":", 3)
+                        if len(parts) == 4 and parts[1] in ("gemini", "groq", "sambanova", "cloudflare"):
+                            provider, key, account = parts[1], parts[2], parts[3]
+                            base_source = next((x for x in NEWS_SOURCES if x["key"] == key), None)
+                            source = dict(base_source) if base_source else None
+                            if source and account in (source.get("accounts") or [source["account"]]):
+                                source["account"] = account
+                            else:
+                                source = None
                             tg("answerCallbackQuery", callback_query_id=callback_query["id"], text=f"در حال اجرا با {provider}...")
                             if source:
                                 tg("sendMessage", chat_id=chat_id, text=f"🔎 بررسی {source['name']} با {provider} شروع شد...", reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
