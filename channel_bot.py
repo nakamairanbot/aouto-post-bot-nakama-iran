@@ -653,8 +653,10 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 ADMIN_USER_IDS = {x.strip() for x in os.environ.get("ADMIN_USER_IDS", "").split(",") if x.strip()}
 TELEGRAM_POLL_SECONDS = 2
 MAX_ITEMS_PER_SOURCE = 1
-GEMINI_MAX_ATTEMPTS = 2
+GEMINI_MAX_ATTEMPTS = 4  # تلاش اصلی + سه تلاش مجدد برای اختلال موقت سرویس
 GEMINI_MIN_REQUEST_INTERVAL = 15  # سقف ۵ درخواست در دقیقه؛ حاشیه امن
+GEMINI_RETRY_BASE_SECONDS = 15
+GEMINI_RETRY_MAX_SECONDS = 120
 GEMINI_429_COOLDOWN_SECONDS = 300  # فقط در خطای نامشخص؛ RPM/RPD جداگانه تشخیص داده می‌شوند
 GROQ_MIN_REQUEST_INTERVAL = 3
 GROQ_LAST_REQUEST_AT = 0.0
@@ -1178,24 +1180,43 @@ def _next_pacific_midnight_seconds():
 
 
 def gemini_request(payload):
-    """درخواست Gemini با تشخیص جداگانه RPM و RPD و ذخیره توقف در DB."""
+    """درخواست مقاوم‌تر به Gemini؛ تلاش مجدد با backoff برای خطاهای موقت شبکه/ظرفیت."""
     global GEMINI_LAST_REQUEST_AT
     pause_until = float(db_get_state("gemini_pause_until", db_get_state("gemini_429_pause_until", "0")) or 0)
     if pause_until > time.time():
         remaining = int(pause_until - time.time())
         raise AIQuotaError(f"Gemini موقتاً متوقف است؛ حدود {remaining // 60 + 1} دقیقه دیگر.")
+
     response = None
+    transient_statuses = {500, 502, 503, 504}
     with GEMINI_REQUEST_LOCK:
         for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
             wait_for = GEMINI_MIN_REQUEST_INTERVAL - (time.monotonic() - GEMINI_LAST_REQUEST_AT)
             if wait_for > 0:
                 time.sleep(wait_for)
             GEMINI_LAST_REQUEST_AT = time.monotonic()
-            response = requests.post(
-                GEMINI_URL,
-                headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
-                json=payload, timeout=120,
-            )
+
+            try:
+                response = requests.post(
+                    GEMINI_URL,
+                    headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=(15, 90),
+                )
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as ex:
+                if attempt >= GEMINI_MAX_ATTEMPTS:
+                    raise RuntimeError(
+                        f"Gemini پس از {GEMINI_MAX_ATTEMPTS} تلاش به‌دلیل اختلال شبکه/Timeout پاسخ نداد: {type(ex).__name__}"
+                    ) from ex
+                delay = min(GEMINI_RETRY_MAX_SECONDS, GEMINI_RETRY_BASE_SECONDS * (2 ** (attempt - 1)))
+                delay += random.uniform(0, 5)
+                print(
+                    f"[Gemini] خطای موقت شبکه ({type(ex).__name__})؛ تلاش {attempt + 1}/{GEMINI_MAX_ATTEMPTS} پس از {delay:.1f} ثانیه.",
+                    flush=True,
+                )
+                time.sleep(delay)
+                continue
+
             if response.status_code == 429:
                 try:
                     detail = response.json().get("error", {}).get("message", "")
@@ -1216,9 +1237,22 @@ def gemini_request(payload):
                     cooldown = max(cooldown, retry_after)
                 db_set_state("gemini_pause_until", str(time.time() + cooldown))
                 raise AIQuotaError(f"Gemini: {reason}؛ توقف {cooldown // 60} دقیقه‌ای. {detail[:220]}")
-            if response.status_code != 503 or attempt == GEMINI_MAX_ATTEMPTS:
+
+            if response.status_code not in transient_statuses or attempt >= GEMINI_MAX_ATTEMPTS:
                 break
-            time.sleep(20 * attempt)
+
+            retry_after = _retry_after_seconds(response)
+            exponential_delay = min(
+                GEMINI_RETRY_MAX_SECONDS,
+                GEMINI_RETRY_BASE_SECONDS * (2 ** (attempt - 1)),
+            )
+            delay = max(exponential_delay, retry_after or 0) + random.uniform(0, 5)
+            print(
+                f"[Gemini] خطای موقت HTTP {response.status_code}؛ تلاش {attempt + 1}/{GEMINI_MAX_ATTEMPTS} پس از {delay:.1f} ثانیه.",
+                flush=True,
+            )
+            time.sleep(delay)
+
     return _extract_gemini_text(response)
 
 
