@@ -1250,7 +1250,7 @@ def _next_pacific_midnight_seconds():
     return max(60, int((reset - now).total_seconds()))
 
 
-def _gemini_request_with_key(payload, api_key, key_label, max_attempts=None):
+def _gemini_request_with_key(payload, api_key, key_label):
     """درخواست مقاوم‌تر با یک کلید مشخص Gemini."""
     global GEMINI_LAST_REQUEST_AT
     pause_state_key = f"gemini_pause_until_{key_label}"
@@ -1261,10 +1261,9 @@ def _gemini_request_with_key(payload, api_key, key_label, max_attempts=None):
         raise AIQuotaError(f"Gemini موقتاً متوقف است؛ حدود {remaining // 60 + 1} دقیقه دیگر.")
 
     response = None
-    attempts_limit = max(1, int(max_attempts or GEMINI_MAX_ATTEMPTS))
     transient_statuses = {500, 502, 503, 504}
     with GEMINI_REQUEST_LOCK:
-        for attempt in range(1, attempts_limit + 1):
+        for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
             wait_for = GEMINI_MIN_REQUEST_INTERVAL - (time.monotonic() - GEMINI_LAST_REQUEST_AT)
             if wait_for > 0:
                 time.sleep(wait_for)
@@ -1278,14 +1277,14 @@ def _gemini_request_with_key(payload, api_key, key_label, max_attempts=None):
                     timeout=(15, 90),
                 )
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as ex:
-                if attempt >= attempts_limit:
+                if attempt >= GEMINI_MAX_ATTEMPTS:
                     raise RuntimeError(
-                        f"Gemini پس از {attempts_limit} تلاش به‌دلیل اختلال شبکه/Timeout پاسخ نداد: {type(ex).__name__}"
+                        f"Gemini پس از {GEMINI_MAX_ATTEMPTS} تلاش به‌دلیل اختلال شبکه/Timeout پاسخ نداد: {type(ex).__name__}"
                     ) from ex
                 delay = min(GEMINI_RETRY_MAX_SECONDS, GEMINI_RETRY_BASE_SECONDS * (2 ** (attempt - 1)))
                 delay += random.uniform(0, 5)
                 print(
-                    f"[Gemini] خطای موقت شبکه ({type(ex).__name__})؛ تلاش {attempt + 1}/{attempts_limit} پس از {delay:.1f} ثانیه.",
+                    f"[Gemini] خطای موقت شبکه ({type(ex).__name__})؛ تلاش {attempt + 1}/{GEMINI_MAX_ATTEMPTS} پس از {delay:.1f} ثانیه.",
                     flush=True,
                 )
                 time.sleep(delay)
@@ -1312,7 +1311,7 @@ def _gemini_request_with_key(payload, api_key, key_label, max_attempts=None):
                 db_set_state(pause_state_key, str(time.time() + cooldown))
                 raise AIQuotaError(f"Gemini ({key_label}): {reason}؛ توقف {cooldown // 60} دقیقه‌ای. {detail[:220]}")
 
-            if response.status_code not in transient_statuses or attempt >= attempts_limit:
+            if response.status_code not in transient_statuses or attempt >= GEMINI_MAX_ATTEMPTS:
                 break
 
             retry_after = _retry_after_seconds(response)
@@ -1322,7 +1321,7 @@ def _gemini_request_with_key(payload, api_key, key_label, max_attempts=None):
             )
             delay = max(exponential_delay, retry_after or 0) + random.uniform(0, 5)
             print(
-                f"[Gemini] خطای موقت HTTP {response.status_code}؛ تلاش {attempt + 1}/{attempts_limit} پس از {delay:.1f} ثانیه.",
+                f"[Gemini] خطای موقت HTTP {response.status_code}؛ تلاش {attempt + 1}/{GEMINI_MAX_ATTEMPTS} پس از {delay:.1f} ثانیه.",
                 flush=True,
             )
             time.sleep(delay)
@@ -1330,7 +1329,7 @@ def _gemini_request_with_key(payload, api_key, key_label, max_attempts=None):
     return _extract_gemini_text(response)
 
 
-def gemini_request(payload, max_attempts=None):
+def gemini_request(payload):
     """ابتدا کلید اصلی را امتحان می‌کند؛ در صورت اتمام سهمیه، به کلید دوم می‌رود."""
     keys = [("key1", GEMINI_KEY), ("key2", GEMINI_KEY2)]
     available = [(label, key) for label, key in keys if key]
@@ -1342,7 +1341,7 @@ def gemini_request(payload, max_attempts=None):
         try:
             if index > 0:
                 print(f"[Gemini] کلید قبلی در دسترس نبود؛ استفاده از {label}.", flush=True)
-            return _gemini_request_with_key(payload, key, label, max_attempts=max_attempts)
+            return _gemini_request_with_key(payload, key, label)
         except AIQuotaError as ex:
             errors.append(str(ex))
             if index == len(available) - 1:
@@ -1605,16 +1604,19 @@ def translate_source_item(source, item, provider="gemini"):
 اصول نگارش:
 1) اصل خبر را بفهم و مهم‌ترین اتفاق را در تیتر کوتاه، روشن و کنجکاوی‌برانگیز بیان کن. از تیترهای کلیشه‌ای مثل «خبر جدیدی منتشر شد» دوری کن.
 2) شروع متن را متنوع و طبیعی بنویس. در صورت تناسب، با خود اتفاق، یک نکته مهم یا جزئیات جالب شروع کن. از عبارت‌های تکراری مثل «طرفداران بالاخره...» در همه خبرها استفاده نکن.
-3) نثر زنده، روان و حرفه‌ای اما صمیمی باشد. از لحن خشک روابط عمومی، ترجمه کلمه‌به‌کلمه و جمله‌های بی‌روح دوری کن.
-4) اطلاعات را با ریتم خوب بچین: اصل اتفاق، جزئیات مهم، سپس زمینه یا اهمیت آن فقط اگر منبع پشتیبانی می‌کند. خبر کوتاه را بی‌دلیل کش نده.
-5) اگر منبع چند نکته مستقل دارد، از ۲ تا ۴ بخش کوتاه با زیرعنوان‌های متناسب و متنوع استفاده کن. اگر خبر ساده است، یک یا دو پاراگراف کافی است. زیرعنوان‌ها را برای هر خبر متناسب بساز.
-6) جزئیات جذاب خود منبع را حفظ کن: نام اثر، سازنده، استودیو، تاریخ، پلتفرم، آمار، رتبه و نقل‌قول. نام رسمی آثار و اشخاص را با املای اصلی نگه دار.
-7) هیچ اسم، تاریخ، دلیل، واکنش، نقل‌قول، آمار، رتبه یا جزئیاتی را جعل نکن. تحلیل و حدس را به‌عنوان واقعیت ننویس.
-8) متن را خوش‌خوان و قابل اسکن بنویس. از پاراگراف‌های کوتاه، فاصله مناسب و در صورت نیاز جداکننده «┄┄┄┄┄┄┄┄» استفاده کن. ۱ تا ۴ ایموجی مرتبط کافی است؛ ایموجی تزئینی نچین.
-9) ساختار و شروع همه پست‌ها نباید یکسان باشد. تنوع طبیعی ایجاد کن، نه تنوع تصنعی.
-10) از مقدمه بی‌فایده، نتیجه‌گیری کلیشه‌ای، نظر شخصی، منبع‌نویسی و عبارت «طبق گزارش‌ها» خودداری کن.
-11) summary را حدود ۱۰۰۰ نویسه یا کمتر نگه دار و مهم‌ترین اطلاعات را حفظ کن. هشتگ، لینک و امضای کانال اضافه نکن؛ قالب انتشار در مرحله بعد اضافه می‌شود.
-12) تبلیغ صرف، لینک بی‌توضیح، متن نامفهوم یا محتوای فاقد خبر قابل‌تأیید را دقیقاً با NO_VERIFIED_NEWS پاسخ بده. کوتاه بودن متن به‌تنهایی دلیل رد خبر نیست؛ اگر یک واقعیت روشن دارد، همان را دقیق و جذاب بنویس.
+3) لحن اصلی متن باید خودمونی، گرم و طبیعی باشد؛ انگار یک ادمینِ آشنا به دنیای انیمه، فیلم و سریال دارد خبر را برای رفقایش تعریف می‌کند، نه اینکه یک خبرگزاری رسمی گزارش بنویسد. فارسی محاوره‌ایِ تمیز و روان به کار ببر؛ مثلاً در جای مناسب «قراره»، «می‌تونه»، «به‌نظر می‌رسه»، «رسیده»، «رو» و «براش» طبیعی‌تر از شکل‌های بیش‌ازحد رسمی هستند. البته متن باید مرتب و قابل‌اعتماد بماند و به لودگی یا شکسته‌نویسی افراطی نرسد.
+4) هرجا خودت داری اتفاق را توضیح می‌دهی، مستقیم و راحت حرف بزن؛ جمله‌های اداری مثل «این موضوع حاکی از آن است»، «قابل ذکر است»، «در همین راستا»، «به نقل از» و «مورد توجه قرار گرفته است» را تا جای ممکن با بیان ساده و محاوره‌ای جایگزین کن. به‌جای توضیح‌های کتابی، اصل ماجرا را طوری بگو که مخاطب با یک بار خواندن بگیرد.
+5) با مخاطب مثل یک دوست هم‌علاقه صحبت کن، اما مدام از خطاب‌هایی مثل «رفقا»، «بچه‌ها»، «طرفدارای عزیز» یا «همراهان گرامی» استفاده نکن؛ فقط اگر واقعاً به شروع متن می‌آید، گاهی از آن‌ها استفاده کن. لحن خودمونی باید در انتخاب جمله‌ها حس شود، نه با چپاندن اصطلاحات عامیانه.
+6) نقل‌قول مستقیم، اسم رسمی آثار و افراد، عنوان‌ها و متن‌هایی را که از منبع نقل شده‌اند تحریف نکن؛ خودمونی‌سازی فقط برای توضیح و روایت خودت است.
+7) اطلاعات را با ریتم خوب بچین: اصل اتفاق، جزئیات مهم، سپس زمینه یا اهمیت آن فقط اگر منبع پشتیبانی می‌کند. خبر کوتاه را بی‌دلیل کش نده.
+8) اگر منبع چند نکته مستقل دارد، از ۲ تا ۴ بخش کوتاه با زیرعنوان‌های متناسب و متنوع استفاده کن. اگر خبر ساده است، یک یا دو پاراگراف کافی است. زیرعنوان‌ها را برای هر خبر متناسب بساز.
+9) جزئیات جذاب خود منبع را حفظ کن: نام اثر، سازنده، استودیو، تاریخ، پلتفرم، آمار، رتبه و نقل‌قول. نام رسمی آثار و اشخاص را با املای اصلی نگه دار.
+10) هیچ اسم، تاریخ، دلیل، واکنش، نقل‌قول، آمار، رتبه یا جزئیاتی را جعل نکن. تحلیل و حدس را به‌عنوان واقعیت ننویس.
+11) متن را خوش‌خوان و قابل اسکن بنویس. از پاراگراف‌های کوتاه، فاصله مناسب و در صورت نیاز جداکننده «┄┄┄┄┄┄┄┄» استفاده کن. ۱ تا ۴ ایموجی مرتبط کافی است؛ ایموجی تزئینی نچین.
+12) ساختار و شروع همه پست‌ها نباید یکسان باشد. تنوع طبیعی ایجاد کن، نه تنوع تصنعی.
+13) از مقدمه بی‌فایده، نتیجه‌گیری کلیشه‌ای، نظر شخصی، منبع‌نویسی و عبارت «طبق گزارش‌ها» خودداری کن.
+14) summary را حدود ۱۰۰۰ نویسه یا کمتر نگه دار و مهم‌ترین اطلاعات را حفظ کن. هشتگ، لینک و امضای کانال اضافه نکن؛ قالب انتشار در مرحله بعد اضافه می‌شود.
+15) تبلیغ صرف، لینک بی‌توضیح، متن نامفهوم یا محتوای فاقد خبر قابل‌تأیید را دقیقاً با NO_VERIFIED_NEWS پاسخ بده. کوتاه بودن متن به‌تنهایی دلیل رد خبر نیست؛ اگر یک واقعیت روشن دارد، همان را دقیق و جذاب بنویس.
 
 خروجی فقط یک JSON معتبر و بدون Markdown باشد:
 {{"title":"تیتر فارسی دقیق و جذاب","summary":"متن خبری با پاراگراف‌بندی و خط جدید در صورت نیاز"}}
@@ -1632,7 +1634,7 @@ def translate_source_item(source, item, provider="gemini"):
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048, "responseMimeType": "application/json"},
         }
-        raw = gemini_request(payload, max_attempts=item.get("gemini_max_attempts"))
+        raw = gemini_request(payload)
     else:
         raise ValueError("ارائه‌دهنده هوش مصنوعی ناشناخته است.")
     # رد صریح مدل با خطای قالب JSON یکی نیست؛ این دو را جدا ثبت می‌کنیم.
@@ -1658,33 +1660,6 @@ def translate_source_item(source, item, provider="gemini"):
             f"نمونه پاسخ مدل={str(raw)[:500]}"
         )
     return parsed
-
-
-def translate_source_item_with_fallback(source, item, preferred_provider="gemini", providers=None):
-    """اجرای زنجیره موتورهای AI؛ ترتیب پیش‌فرض برای اخبار عادی Gemini، Groq و Cloudflare است."""
-    providers = list(providers or ["gemini", "groq", "cloudflare"])
-    # این مسیر برای ورودی‌های خودکار است؛ ترتیب ثابت و مستقل از انتخاب‌های قدیمی منو می‌ماند.
-    errors = []
-    for provider in providers:
-        if provider == "gemini" and not (GEMINI_KEY or GEMINI_KEY2):
-            errors.append("Gemini: هیچ کلیدی تنظیم نشده")
-            continue
-        if provider == "groq" and not GROQ_KEY:
-            errors.append("Groq: GROQ_KEY تنظیم نشده")
-            continue
-        if provider == "cloudflare" and not (CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID):
-            errors.append("Cloudflare: توکن یا شناسه حساب تنظیم نشده")
-            continue
-        try:
-            print(f"[AI AUTO FALLBACK] شروع پردازش با {provider}؛ منبع=@{source.get('account', 'unknown')}", flush=True)
-            result = translate_source_item(source, item, provider=provider)
-            # NO_VERIFIED_NEWS به معنی رد آگاهانه محتواست، نه شکست سرویس؛ به مدل بعدی پاس نمی‌دهیم.
-            print(f"[AI AUTO FALLBACK] پردازش با {provider} {'موفق بود' if result is not None else 'محتوا را فاقد خبر قابل‌تأیید دانست'}.", flush=True)
-            return result
-        except Exception as ex:
-            errors.append(f"{provider}: {str(ex)[:350]}")
-            print(f"[AI AUTO FALLBACK] خطا در {provider}: {ex}", flush=True)
-    raise RuntimeError("همه موتورهای هوش مصنوعی ناموفق بودند. ترتیب تلاش: " + " → ".join(providers) + ". جزئیات: " + " | ".join(errors))
 
 
 def review_message_text(source, item, title, body):
@@ -1921,7 +1896,7 @@ def process_direct_post(post_url, provider="gemini", review_chat_id=None):
     source = {
         "key": f"direct_{info['platform']}_{info['account'].lower()}",
         "name": info["name"], "account": info["account"],
-        "heading": "✨ پیشنهادی ناکاماایران",
+        "heading": "📰 پست منتخب ناکاماایران",
     }
     if info["platform"] == "instagram":
         item = fetch_instagram_post_metadata(info["canonical"])
@@ -1951,8 +1926,6 @@ def process_direct_post(post_url, provider="gemini", review_chat_id=None):
             raise RuntimeError("پست موردنظر در خروجی منبع پیدا نشد؛ لینک یا دسترسی عمومی آن را بررسی کن.")
     item["link"] = info["canonical"]
     item["title"] = item.get("title") or info["name"]
-    # در لینک‌های منتخب، Gemini فقط در انتهای زنجیره و با دو تلاش برای هر کلید اجرا می‌شود.
-    item["gemini_max_attempts"] = 2
     review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
     if not review_chat:
         raise RuntimeError("برای بازبینی خبر مستقیم، REVIEW_CHAT_ID یا ADMIN_USER_IDS تنظیم نشده است.")
@@ -1961,10 +1934,7 @@ def process_direct_post(post_url, provider="gemini", review_chat_id=None):
         print(f"[NEWS] لینک مستقیم قبلاً پردازش شده است: {item['link']}", flush=True)
         return 0
     try:
-        translated = translate_source_item_with_fallback(
-            source, item, preferred_provider="groq",
-            providers=["groq", "cloudflare", "gemini"],
-        )
+        translated = translate_source_item(source, item, provider=provider)
         if translated is None:
             db_set_pending_status(row_id, "rejected")
             db_add_seen(source["key"], item)
@@ -2185,7 +2155,8 @@ def build_forwarded_telegram_item(message, sender_id):
             continue
         unique_media_ids.append(file_id)
         normalized_media.append({"type": media_type, "file_id": file_id})
-    # متن ساده فورواردشده هم ورودی معتبر است؛ وجود رسانه الزامی نیست.
+    if not normalized_media:
+        raise ValueError("این پیام عکس، ویدیو یا GIF قابل‌قبولی ندارد. لطفاً رسانه را همراه کپشن فوروارد کن.")
 
     origin = message.get("forward_origin") or {}
     origin_chat = {}
@@ -2225,30 +2196,8 @@ def build_forwarded_telegram_item(message, sender_id):
     }
 
 
-def is_forwarded_telegram_message(message):
-    """تشخیص پیام فورواردشده در Bot API جدید و قدیمی."""
-    return bool(
-        message.get("forward_origin") or message.get("forward_from") or
-        message.get("forward_from_chat") or message.get("forward_sender_name")
-    )
-
-
-def extract_supported_url(text_value):
-    """اولین URL پشتیبانی‌شده را از متن یا کپشن پیدا می‌کند."""
-    for candidate in re.findall(r"https?://[^\s<>]+", text_value or "", flags=re.I):
-        candidate = candidate.rstrip(".,!?،؛:)]}»\"'")
-        try:
-            parse_supported_post_url(candidate)
-            return candidate
-        except ValueError:
-            continue
-    return None
-
-
 def process_forwarded_telegram(item, provider="gemini", review_chat_id=None):
     source = _source_for_key("direct_telegram_forward")
-    # ورودی‌های دستی/منتخب تلگرام نیز زنجیره سریع Groq → Cloudflare → Gemini را دارند.
-    item["gemini_max_attempts"] = 2
     review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
     if not review_chat:
         raise RuntimeError("برای دریافت پست بازبینی، REVIEW_CHAT_ID یا ADMIN_USER_IDS تنظیم نشده است.")
@@ -2256,10 +2205,7 @@ def process_forwarded_telegram(item, provider="gemini", review_chat_id=None):
     if row_id is None:
         return 0
     try:
-        translated = translate_source_item_with_fallback(
-            source, item, preferred_provider="groq",
-            providers=["groq", "cloudflare", "gemini"],
-        )
+        translated = translate_source_item(source, item, provider=provider)
         if translated is None:
             db_set_pending_status(row_id, "rejected")
             db_add_seen(source["key"], item)
@@ -2300,11 +2246,11 @@ def _source_for_key(source_key):
     source = next((x for x in NEWS_SOURCES if x["key"] == source_key), None)
     if source_key == "direct_telegram_forward":
         return {"key": source_key, "name": "پیام فورواردشده تلگرام", "account": "Telegram",
-                "heading": "✨ پیشنهادی ناکاماایران", "hashtags": "#ناکاما_ایران #انیمه #وان_پیس"}
+                "heading": "📨 پست منتخب ناکاماایران", "hashtags": "#ناکاما_ایران #انیمه #وان_پیس"}
     if source is None and source_key.startswith("direct_"):
         account = source_key[len("direct_"):]
         source = {"key": source_key, "name": f"پست مستقیم از @{account}", "account": account,
-                  "heading": "✨ پیشنهادی ناکاماایران", "hashtags": "#ناکاما_ایران #اخبار #انیمه #فیلم_و_سریال"}
+                  "heading": "📰 پست منتخب ناکاماایران", "hashtags": "#ناکاما_ایران #اخبار #انیمه #فیلم_و_سریال"}
     return source
 
 
@@ -2849,7 +2795,7 @@ def handle_telegram_updates():
                     show_home(chat_id)
                     continue
 
-                # سازگاری با حالت قدیمیِ انتخاب فوروارد؛ مسیر خودکار پایین‌تر هم فعال است.
+                # دریافت پیام فورواردشده تلگرام؛ متن/کپشن و file_id عکس نگه داشته می‌شود.
                 if db_get_state(f"forward_telegram_wait_{sender_id}", "") == "1":
                     try:
                         forwarded_item = build_forwarded_telegram_item(message, sender_id)
@@ -2864,7 +2810,7 @@ def handle_telegram_updates():
                            reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
                     continue
 
-                # سازگاری با حالت قدیمیِ انتخاب لینک؛ لینک‌های ارسالی در مسیر خودکار هم پردازش می‌شوند.
+                # دریافت لینک منتخب؛ پس از دریافت، انتخاب موتور هوش مصنوعی نمایش داده می‌شود.
                 if db_get_state(f"direct_link_wait_{sender_id}", "") == "1" and text_value:
                     try:
                         parse_supported_post_url(text_value)
@@ -2892,33 +2838,6 @@ def handle_telegram_updates():
                         tg("sendMessage", chat_id=chat_id, text="❌ هنگام اصلاح/انتشار خطایی رخ داد.", reply_markup=home_keyboard())
                     continue
 
-                # ورودی خودکار: هر پیام فورواردشده (متنی یا دارای رسانه) بدون زدن دکمه پردازش می‌شود.
-                if is_forwarded_telegram_message(message):
-                    try:
-                        forwarded_item = build_forwarded_telegram_item(message, sender_id)
-                        tg("sendMessage", chat_id=chat_id, text="⏳ پیام فورواردشده دریافت شد؛ در حال ساخت پست؛ ترتیب هوش مصنوعی: Gemini، سپس Groq و Cloudflare...")
-                        count = process_forwarded_telegram(forwarded_item, provider="gemini", review_chat_id=chat_id)
-                        result_text = "📝 پست پیشنهادی برای بازبینی آماده شد." if count else "ℹ️ این پیام قبلاً پردازش شده یا محتوای قابل‌استفاده‌ای نداشت."
-                        tg("sendMessage", chat_id=chat_id, text=result_text, reply_markup=home_keyboard())
-                    except Exception as ex:
-                        print(f"[AUTO FORWARDED TELEGRAM ERROR] {ex}", flush=True)
-                        tg("sendMessage", chat_id=chat_id, text=f"❌ پردازش پیام فورواردشده ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
-                    continue
-
-                # هر لینک پشتیبانی‌شده‌ای که ادمین بفرستد، بدون ورود به حالت/منوی انتخاب پردازش می‌شود.
-                incoming_text = (message.get("text") or message.get("caption") or "").strip()
-                direct_url = extract_supported_url(incoming_text)
-                if direct_url:
-                    try:
-                        tg("sendMessage", chat_id=chat_id, text="⏳ لینک دریافت شد؛ در حال ساخت پست پیشنهادی؛ ترتیب هوش مصنوعی: Gemini، سپس Groq و Cloudflare...")
-                        count = process_direct_post(direct_url, provider="gemini", review_chat_id=chat_id)
-                        result_text = "📝 پست پیشنهادی برای بازبینی آماده شد." if count else "ℹ️ این لینک قبلاً پردازش شده یا محتوای قابل‌تأییدی نداشت."
-                        tg("sendMessage", chat_id=chat_id, text=result_text, reply_markup=home_keyboard())
-                    except Exception as ex:
-                        print(f"[AUTO DIRECT LINK ERROR] {direct_url}: {ex}", flush=True)
-                        tg("sendMessage", chat_id=chat_id, text=f"❌ پردازش لینک ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
-                    continue
-
                 if text_value.startswith("/"):
                     command = text_value.split()[0].split("@")[0].lower()
                     if command in command_sources:
@@ -2944,7 +2863,7 @@ def handle_telegram_updates():
 
                 if re.search(r"https?://", text_value, re.I):
                     tg("sendMessage", chat_id=chat_id,
-                       text="این لینک در حال حاضر پشتیبانی نمی‌شود. لینک عمومی X، Instagram یا YouTube را مستقیم بفرست؛ پیام تلگرام را هم مستقیم فوروارد کن.",
+                       text="برای تبدیل لینک به پست، از دکمه «🔗 پست با لینک منتخب» در صفحه اصلی استفاده کن.",
                        reply_markup=home_keyboard())
             time.sleep(1)
         except Exception as ex:
