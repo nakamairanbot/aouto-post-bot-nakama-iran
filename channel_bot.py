@@ -920,9 +920,96 @@ def db_claim_news(source, item, review_chat_id):
     return row[0] if row else None
 
 
+def _news_similarity_words(text):
+    """واژه‌های محتوایی فارسی/انگلیسی با حفظ ترتیب برای سنجش عبارت‌ها."""
+    value = str(text or '').lower()
+    value = value.replace('ي', 'ی').replace('ك', 'ک').replace('ۀ', 'ه').replace('ة', 'ه')
+    value = re.sub(r'[\u064b-\u065f\u0670\u0640]', '', value)
+    value = value.replace('‌', ' ').replace('ـ', ' ')
+    tokens = re.findall(r'[a-z0-9\u0600-\u06ff]+', value)
+    stop_words = {
+        # فارسی: واژه‌های پرتکرار و کم‌ارزش برای تشخیص موضوع خبر
+        'و', 'در', 'به', 'از', 'که', 'را', 'با', 'برای', 'این', 'آن', 'یک', 'تا',
+        'اما', 'هم', 'نیز', 'شد', 'شود', 'شده', 'کرد', 'کرده', 'می', 'خواهد',
+        'اعلام', 'اعلام کرد', 'گفت', 'گزارش', 'گزارشی', 'طبق', 'همچنین', 'درباره',
+        'توسط', 'پس', 'پس از', 'روی', 'بر', 'عنوان', 'جدید', 'جدیدترین', 'خبر',
+        # زمینه/نام یک اثر ممکن است در چند خبر مستقل تکرار شود؛ وزنش را کم می‌کنیم.
+        'فصل', 'قسمت', 'سریال', 'انیمه', 'مانگا', 'فیلم', 'وان', 'پیس', 'one', 'piece',
+        'لایو', 'اکشن', 'نتفلیکس',
+        'اخبار', 'منتشر', 'منتشر شد', 'رسما', 'رسمی', 'اکنون', 'امروز', 'دیروز',
+        # English
+        'the', 'a', 'an', 'and', 'or', 'but', 'for', 'to', 'of', 'in', 'on', 'at',
+        'by', 'with', 'from', 'as', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
+        'has', 'have', 'had', 'will', 'would', 'can', 'could', 'it', 'its', 'this',
+        'that', 'these', 'those', 'new', 'latest', 'official', 'announced', 'reveals',
+        'revealed', 'report', 'reports', 'according', 'now', 'today', 'yesterday',
+    }
+    return [t for t in tokens if len(t) > 1 and t not in stop_words]
+
+
+def _news_similarity_tokens(text):
+    return set(_news_similarity_words(text))
+
+
+def _news_content_is_duplicate(title, body, old_title, old_body):
+    """مقایسه خبرهای بازنویسی‌شده؛ آستانه‌ها عمداً محافظه‌کارانه‌اند."""
+    new_tokens = _news_similarity_tokens(f'{title} {body}')
+    old_tokens = _news_similarity_tokens(f'{old_title} {old_body}')
+    if min(len(new_tokens), len(old_tokens)) < 8:
+        return False
+    common = new_tokens & old_tokens
+    if len(common) < 5:
+        return False
+    union = new_tokens | old_tokens
+    jaccard = len(common) / max(1, len(union))
+    containment = len(common) / max(1, min(len(new_tokens), len(old_tokens)))
+
+    def bigrams(tokens_text):
+        words = _news_similarity_words(tokens_text)
+        return set(zip(words, words[1:]))
+
+    new_bigrams = bigrams(f'{title} {body}')
+    old_bigrams = bigrams(f'{old_title} {old_body}')
+    bigram_union = new_bigrams | old_bigrams
+    bigram_similarity = len(new_bigrams & old_bigrams) / max(1, len(bigram_union))
+    return (jaccard >= 0.27 and containment >= 0.50) or (containment >= 0.72 and bigram_similarity >= 0.18)
+
+
 def db_complete_claim(row_id, title, body):
+    """پیش از صف بازبینی، متن تولیدشده را با خبرهای قبلی همان دسته تطبیق می‌دهد.
+
+    نتیجه: True=تکمیل شد، 'duplicate'=خبر تکراری بود، False=رزرو معتبر نبود.
+    قفل advisory باعث می‌شود دو موتور هم‌زمان نتوانند یک اتفاق را وارد صف کنند.
+    """
     with db_connect() as conn:
         with conn.cursor() as cur:
+            cur.execute("SELECT source_key FROM news_pending WHERE id=%s AND status='processing'", (row_id,))
+            claim = cur.fetchone()
+            if not claim:
+                conn.rollback()
+                return False
+            source_key = claim[0]
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f'news-content:{source_key}',))
+            cur.execute("""
+                SELECT id, title, body
+                FROM news_pending
+                WHERE source_key=%s AND id<>%s
+                  AND status IN ('pending','publishing','published','rejected','review_error')
+                  AND created_at >= NOW() - INTERVAL '30 days'
+                ORDER BY created_at DESC
+                LIMIT 250
+            """, (source_key, row_id))
+            previous = cur.fetchall()
+            duplicate_id = next((
+                old_id for old_id, old_title, old_body in previous
+                if _news_content_is_duplicate(title, body, old_title, old_body)
+            ), None)
+            if duplicate_id is not None:
+                cur.execute("UPDATE news_pending SET title=%s, body=%s, status='rejected' WHERE id=%s AND status='processing'",
+                            (title, body, row_id))
+                conn.commit()
+                print(f"[NEWS DEDUP] خبر تکراری در دسته {source_key} شناسایی شد؛ ردیف قبلی=#{duplicate_id}، ردیف جدید=#{row_id}.", flush=True)
+                return 'duplicate'
             cur.execute("""UPDATE news_pending SET title=%s, body=%s, status='pending'
                            WHERE id=%s AND status='processing' RETURNING id""", (title, body, row_id))
             row = cur.fetchone()
@@ -1610,7 +1697,10 @@ def process_direct_post(post_url, provider="gemini", review_chat_id=None):
             db_set_pending_status(row_id, "rejected")
             db_add_seen(source["key"], item)
             return 0
-        if not db_complete_claim(row_id, translated["title"], translated["summary"]):
+        completion = db_complete_claim(row_id, translated["title"], translated["summary"])
+        if completion == "duplicate":
+            return 0
+        if completion is not True:
             raise RuntimeError("رزرو خبر مستقیم پیش از تکمیل از دست رفت.")
     except Exception:
         db_set_pending_status(row_id, "failed")
@@ -1726,7 +1816,11 @@ def process_source(source, provider="gemini", review_chat_id=None):
             db_add_seen(source["key"], item)
             return 0
 
-        if not db_complete_claim(row_id, translated['title'], translated['summary']):
+        completion = db_complete_claim(row_id, translated['title'], translated['summary'])
+        if completion == "duplicate":
+            print(f"[NEWS DEDUP] خبر {item['link']} به دلیل تکراری بودن در همین دسته وارد بازبینی نشد.", flush=True)
+            return 0
+        if completion is not True:
             raise RuntimeError("رزرو خبر پیش از تکمیل از دست رفت؛ برای جلوگیری از انتشار تکراری متوقف شد.")
         review_text = review_message_text(source, item, translated['title'], translated['summary'])
         keyboard = {"inline_keyboard": [
@@ -1860,7 +1954,11 @@ def process_forwarded_telegram(item, provider="gemini", review_chat_id=None):
             db_set_pending_status(row_id, "rejected")
             db_add_seen(source["key"], item)
             return 0
-        if not db_complete_claim(row_id, translated["title"], translated["summary"]):
+        completion = db_complete_claim(row_id, translated["title"], translated["summary"])
+        if completion == "duplicate":
+            print(f"[NEWS DEDUP] پیام فورواردشده #{row_id} تکراری بود و وارد بازبینی نشد.", flush=True)
+            return 0
+        if completion is not True:
             raise RuntimeError("رزرو پیام فورواردشده پیش از تکمیل از دست رفت.")
         review_text = review_message_text(source, item, translated["title"], translated["summary"])
         keyboard = {"inline_keyboard": [
