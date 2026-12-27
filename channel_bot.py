@@ -559,6 +559,8 @@ def fetch_news_from_feed(feed_url, timeout=(8, 20)):
                 "title": title_clean[:500],
                 "description": description_clean[:3000],
                 "link": link.strip(),
+                # تاریخ خام RSS را نگه می‌داریم تا اختلاف timezone/فرمت قابل ردیابی باشد.
+                "published_raw": date_text.strip() if date_text else "",
                 "published": published.isoformat(),
                 "source": ("وب‌سایت " + feed_url.split('/')[2]
                            if feed_url.split('/')[2] in {"discussingfilm.net", "animecorner.me"}
@@ -1567,8 +1569,27 @@ def get_today_unseen_items(source):
         published = parse_feed_date(item.get("published"))
         if not published:
             stats["missing_date"] += 1
+            if source.get("account") == "TheWillOfMarco":
+                print(
+                    "[NEWS DATE DEBUG] "
+                    f"عنوان={clean_html(item.get('title', ''))[:100]} | "
+                    f"خام RSS={item.get('published_raw') or 'ناموجود'} | "
+                    "UTC=ناموجود | تهران=ناموجود",
+                    flush=True,
+                )
             continue
-        if published.astimezone(ZoneInfo(TIMEZONE)).date() != today_tehran:
+        published_utc = published.astimezone(timezone.utc)
+        published_local = published.astimezone(ZoneInfo(TIMEZONE))
+        if source.get("account") == "TheWillOfMarco":
+            print(
+                "[NEWS DATE DEBUG] "
+                f"عنوان={clean_html(item.get('title', ''))[:100]} | "
+                f"خام RSS={item.get('published_raw') or 'ناموجود'} | "
+                f"UTC={published_utc.isoformat()} | "
+                f"تهران={published_local.isoformat()}",
+                flush=True,
+            )
+        if published_local.date() != today_tehran:
             stats["other_date"] += 1
             continue
         stats["today"] += 1
