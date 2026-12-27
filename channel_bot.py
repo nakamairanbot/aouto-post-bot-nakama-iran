@@ -1250,8 +1250,9 @@ def _next_pacific_midnight_seconds():
     return max(60, int((reset - now).total_seconds()))
 
 
-def _gemini_request_with_key(payload, api_key, key_label):
-    """درخواست مقاوم‌تر با یک کلید مشخص Gemini."""
+def _gemini_request_with_key(payload, api_key, key_label, max_attempts=None):
+    """درخواست مقاوم‌تر با یک کلید مشخص Gemini؛ امکان محدودکردن retry برای پست دستی."""
+    max_attempts = max(1, int(max_attempts or GEMINI_MAX_ATTEMPTS))
     global GEMINI_LAST_REQUEST_AT
     pause_state_key = f"gemini_pause_until_{key_label}"
     legacy_pause = db_get_state("gemini_pause_until", db_get_state("gemini_429_pause_until", "0")) if key_label == "key1" else "0"
@@ -1263,7 +1264,7 @@ def _gemini_request_with_key(payload, api_key, key_label):
     response = None
     transient_statuses = {500, 502, 503, 504}
     with GEMINI_REQUEST_LOCK:
-        for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
+        for attempt in range(1, max_attempts + 1):
             wait_for = GEMINI_MIN_REQUEST_INTERVAL - (time.monotonic() - GEMINI_LAST_REQUEST_AT)
             if wait_for > 0:
                 time.sleep(wait_for)
@@ -1277,14 +1278,14 @@ def _gemini_request_with_key(payload, api_key, key_label):
                     timeout=(15, 90),
                 )
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as ex:
-                if attempt >= GEMINI_MAX_ATTEMPTS:
+                if attempt >= max_attempts:
                     raise RuntimeError(
-                        f"Gemini پس از {GEMINI_MAX_ATTEMPTS} تلاش به‌دلیل اختلال شبکه/Timeout پاسخ نداد: {type(ex).__name__}"
+                        f"Gemini پس از {max_attempts} تلاش به‌دلیل اختلال شبکه/Timeout پاسخ نداد: {type(ex).__name__}"
                     ) from ex
                 delay = min(GEMINI_RETRY_MAX_SECONDS, GEMINI_RETRY_BASE_SECONDS * (2 ** (attempt - 1)))
                 delay += random.uniform(0, 5)
                 print(
-                    f"[Gemini] خطای موقت شبکه ({type(ex).__name__})؛ تلاش {attempt + 1}/{GEMINI_MAX_ATTEMPTS} پس از {delay:.1f} ثانیه.",
+                    f"[Gemini] خطای موقت شبکه ({type(ex).__name__})؛ تلاش {attempt + 1}/{max_attempts} پس از {delay:.1f} ثانیه.",
                     flush=True,
                 )
                 time.sleep(delay)
@@ -1311,7 +1312,7 @@ def _gemini_request_with_key(payload, api_key, key_label):
                 db_set_state(pause_state_key, str(time.time() + cooldown))
                 raise AIQuotaError(f"Gemini ({key_label}): {reason}؛ توقف {cooldown // 60} دقیقه‌ای. {detail[:220]}")
 
-            if response.status_code not in transient_statuses or attempt >= GEMINI_MAX_ATTEMPTS:
+            if response.status_code not in transient_statuses or attempt >= max_attempts:
                 break
 
             retry_after = _retry_after_seconds(response)
@@ -1321,7 +1322,7 @@ def _gemini_request_with_key(payload, api_key, key_label):
             )
             delay = max(exponential_delay, retry_after or 0) + random.uniform(0, 5)
             print(
-                f"[Gemini] خطای موقت HTTP {response.status_code}؛ تلاش {attempt + 1}/{GEMINI_MAX_ATTEMPTS} پس از {delay:.1f} ثانیه.",
+                f"[Gemini] خطای موقت HTTP {response.status_code}؛ تلاش {attempt + 1}/{max_attempts} پس از {delay:.1f} ثانیه.",
                 flush=True,
             )
             time.sleep(delay)
@@ -1329,7 +1330,7 @@ def _gemini_request_with_key(payload, api_key, key_label):
     return _extract_gemini_text(response)
 
 
-def gemini_request(payload):
+def gemini_request(payload, max_attempts=None):
     """ابتدا کلید اصلی را امتحان می‌کند؛ در صورت اتمام سهمیه، به کلید دوم می‌رود."""
     keys = [("key1", GEMINI_KEY), ("key2", GEMINI_KEY2)]
     available = [(label, key) for label, key in keys if key]
@@ -1340,15 +1341,19 @@ def gemini_request(payload):
     for index, (label, key) in enumerate(available):
         try:
             if index > 0:
-                print(f"[Gemini] کلید قبلی در دسترس نبود؛ استفاده از {label}.", flush=True)
-            return _gemini_request_with_key(payload, key, label)
-        except AIQuotaError as ex:
-            errors.append(str(ex))
-            if index == len(available) - 1:
-                raise AIQuotaError("سهمیه هر دو کلید Gemini در دسترس نیست. " + " | ".join(errors)) from ex
-            print(f"[Gemini] سهمیه کلید {label} تمام/محدود شده؛ انتقال به کلید بعدی.", flush=True)
+                print(f"[Gemini] کلید قبلی ناموفق بود؛ استفاده از {label}.", flush=True)
+            return _gemini_request_with_key(payload, key, label, max_attempts=max_attempts)
+        except Exception as ex:
+            errors.append(f"{label}: {type(ex).__name__}: {str(ex)[:220]}")
+            if index < len(available) - 1:
+                print(f"[Gemini] کلید {label} ناموفق بود؛ انتقال به کلید بعدی.", flush=True)
+                continue
+            message = "هیچ‌کدام از کلیدهای Gemini پاسخ ندادند. " + " | ".join(errors)
+            if isinstance(ex, AIQuotaError):
+                raise AIQuotaError(message) from ex
+            raise RuntimeError(message) from ex
 
-    raise AIQuotaError("کلیدهای Gemini قابل استفاده نیستند. " + " | ".join(errors))
+    raise RuntimeError("کلیدهای Gemini قابل استفاده نیستند. " + " | ".join(errors))
 
 
 def groq_request(prompt):
@@ -1580,7 +1585,7 @@ def cloudflare_request(prompt):
     return content.strip()
 
 
-def translate_source_item(source, item, provider="gemini"):
+def translate_source_item(source, item, provider="gemini", gemini_max_attempts=None):
     published = parse_feed_date(item.get("published"))
     published_local = published.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y-%m-%d %H:%M") if published else "نامشخص"
     evidence_limit = (
@@ -1634,7 +1639,7 @@ def translate_source_item(source, item, provider="gemini"):
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048, "responseMimeType": "application/json"},
         }
-        raw = gemini_request(payload)
+        raw = gemini_request(payload, max_attempts=gemini_max_attempts)
     else:
         raise ValueError("ارائه‌دهنده هوش مصنوعی ناشناخته است.")
     # رد صریح مدل با خطای قالب JSON یکی نیست؛ این دو را جدا ثبت می‌کنیم.
@@ -1660,6 +1665,28 @@ def translate_source_item(source, item, provider="gemini"):
             f"نمونه پاسخ مدل={str(raw)[:500]}"
         )
     return parsed
+
+
+def translate_user_submitted_item(source, item):
+    """ترتیب سریع پردازش پست‌های دستی: Groq، سپس Cloudflare و در آخر Gemini."""
+    errors = []
+    for provider in ("groq", "cloudflare", "gemini"):
+        try:
+            print(f"[MANUAL POST AI] شروع پردازش با {provider}", flush=True)
+            result = translate_source_item(
+                source, item, provider=provider,
+                gemini_max_attempts=2 if provider == "gemini" else None,
+            )
+            # رد محتوایی مدل یعنی منبع خبر قابل‌تأیید نیست؛ به مدل بعدی پاس نمی‌دهیم.
+            if result is None:
+                print(f"[MANUAL POST AI] {provider} محتوا را فاقد خبر قابل‌تأیید تشخیص داد.", flush=True)
+                return None
+            print(f"[MANUAL POST AI] پردازش موفق با {provider}", flush=True)
+            return result
+        except Exception as ex:
+            errors.append(f"{provider}: {type(ex).__name__}: {str(ex)[:220]}")
+            print(f"[MANUAL POST AI] شکست {provider}: {ex}", flush=True)
+    raise AIProcessingError("هر سه موتور هوش مصنوعی ناموفق بودند. " + " | ".join(errors))
 
 
 def review_message_text(source, item, title, body):
@@ -1890,13 +1917,13 @@ def parse_supported_post_url(post_url):
     raise ValueError("لینک پشتیبانی نمی‌شود. از این بخش فقط لینک عمومی X، Instagram یا YouTube را بفرست؛ پیام تلگرام را با دکمه فوروارد دریافت می‌کنیم.")
 
 
-def process_direct_post(post_url, provider="gemini", review_chat_id=None):
+def process_direct_post(post_url, provider="auto", review_chat_id=None):
     """یک پست مشخص از لینک ارسالی را دریافت و برای بازبینی آماده می‌کند."""
     info = parse_supported_post_url(post_url)
     source = {
         "key": f"direct_{info['platform']}_{info['account'].lower()}",
         "name": info["name"], "account": info["account"],
-        "heading": "📰 پست منتخب ناکاماایران",
+        "heading": "✨ پیشنهادی ناکاماایران",
     }
     if info["platform"] == "instagram":
         item = fetch_instagram_post_metadata(info["canonical"])
@@ -1934,7 +1961,7 @@ def process_direct_post(post_url, provider="gemini", review_chat_id=None):
         print(f"[NEWS] لینک مستقیم قبلاً پردازش شده است: {item['link']}", flush=True)
         return 0
     try:
-        translated = translate_source_item(source, item, provider=provider)
+        translated = translate_user_submitted_item(source, item)
         if translated is None:
             db_set_pending_status(row_id, "rejected")
             db_add_seen(source["key"], item)
@@ -2155,8 +2182,7 @@ def build_forwarded_telegram_item(message, sender_id):
             continue
         unique_media_ids.append(file_id)
         normalized_media.append({"type": media_type, "file_id": file_id})
-    if not normalized_media:
-        raise ValueError("این پیام عکس، ویدیو یا GIF قابل‌قبولی ندارد. لطفاً رسانه را همراه کپشن فوروارد کن.")
+    # متن فورواردشده به‌تنهایی هم ورودی معتبر است؛ اگر رسانه‌ای باشد همان رسانه حفظ می‌شود.
 
     origin = message.get("forward_origin") or {}
     origin_chat = {}
@@ -2196,7 +2222,7 @@ def build_forwarded_telegram_item(message, sender_id):
     }
 
 
-def process_forwarded_telegram(item, provider="gemini", review_chat_id=None):
+def process_forwarded_telegram(item, provider="auto", review_chat_id=None):
     source = _source_for_key("direct_telegram_forward")
     review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
     if not review_chat:
@@ -2205,7 +2231,7 @@ def process_forwarded_telegram(item, provider="gemini", review_chat_id=None):
     if row_id is None:
         return 0
     try:
-        translated = translate_source_item(source, item, provider=provider)
+        translated = translate_user_submitted_item(source, item)
         if translated is None:
             db_set_pending_status(row_id, "rejected")
             db_add_seen(source["key"], item)
@@ -2246,11 +2272,11 @@ def _source_for_key(source_key):
     source = next((x for x in NEWS_SOURCES if x["key"] == source_key), None)
     if source_key == "direct_telegram_forward":
         return {"key": source_key, "name": "پیام فورواردشده تلگرام", "account": "Telegram",
-                "heading": "📨 پست منتخب ناکاماایران", "hashtags": "#ناکاما_ایران #انیمه #وان_پیس"}
+                "heading": "✨ پیشنهادی ناکاماایران", "hashtags": "#ناکاما_ایران #انیمه #وان_پیس"}
     if source is None and source_key.startswith("direct_"):
         account = source_key[len("direct_"):]
         source = {"key": source_key, "name": f"پست مستقیم از @{account}", "account": account,
-                  "heading": "📰 پست منتخب ناکاماایران", "hashtags": "#ناکاما_ایران #اخبار #انیمه #فیلم_و_سریال"}
+                  "heading": "✨ پیشنهادی ناکاماایران", "hashtags": "#ناکاما_ایران #اخبار #انیمه #فیلم_و_سریال"}
     return source
 
 
@@ -2795,34 +2821,50 @@ def handle_telegram_updates():
                     show_home(chat_id)
                     continue
 
-                # دریافت پیام فورواردشده تلگرام؛ متن/کپشن و file_id عکس نگه داشته می‌شود.
-                if db_get_state(f"forward_telegram_wait_{sender_id}", "") == "1":
+                # هر پیام فورواردشده از تلگرام، بدون فعال‌کردن حالت یا زدن دکمه، خودکار پردازش می‌شود.
+                forward_origin = message.get("forward_origin") or {}
+                is_forwarded = bool(
+                    forward_origin or message.get("forward_date") or
+                    message.get("forward_from") or message.get("forward_from_chat") or
+                    message.get("forward_sender_name")
+                )
+                if is_forwarded:
+                    status_message = tg("sendMessage", chat_id=chat_id,
+                                        text="📨 پیام فورواردشده دریافت شد؛ دارم متن پست رو آماده می‌کنم...")
                     try:
                         forwarded_item = build_forwarded_telegram_item(message, sender_id)
-                        db_set_state(f"forward_telegram_wait_{sender_id}", "")
-                        db_set_state(f"forward_telegram_payload_{sender_id}", json.dumps(forwarded_item, ensure_ascii=False))
-                        tg("sendMessage", chat_id=chat_id,
-                           text="✅ پیام و رسانه دریافت شد. با کدام هوش مصنوعی متن پست را بسازم؟",
-                           reply_markup=forwarded_ai_choice_keyboard())
+                        count = process_forwarded_telegram(forwarded_item, provider="auto", review_chat_id=chat_id)
+                        result_text = "📝 پست پیشنهادی ناکاماایران برای بازبینی آماده شد." if count else "ℹ️ این پیام قبلاً پردازش شده یا اطلاعات کافی برای ساخت پست نداشت."
+                        tg("sendMessage", chat_id=chat_id, text=result_text, reply_markup=home_keyboard())
                     except Exception as ex:
+                        print(f"[AUTO FORWARDED TELEGRAM ERROR] {ex}", flush=True)
                         tg("sendMessage", chat_id=chat_id,
-                           text=f"⚠️ {str(ex)}\nدوباره یک پیام تلگرامی دارای عکس، ویدیو یا GIF و متن/کپشن را فوروارد کن.",
-                           reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
+                           text=f"❌ ساخت پست از پیام فورواردشده ناموفق بود: {str(ex)[:250]}",
+                           reply_markup=home_keyboard())
                     continue
 
-                # دریافت لینک منتخب؛ پس از دریافت، انتخاب موتور هوش مصنوعی نمایش داده می‌شود.
-                if db_get_state(f"direct_link_wait_{sender_id}", "") == "1" and text_value:
+                # هر لینک پشتیبانی‌شده‌ای که مستقیم ارسال شود، بدون منو و انتخاب موتور پردازش می‌شود.
+                url_match = re.search(r"https?://[^\s<>]+", text_value, re.I)
+                if url_match:
+                    submitted_url = url_match.group(0).rstrip(".,!?؛،)]}>")
                     try:
-                        parse_supported_post_url(text_value)
-                        db_set_state(f"direct_link_wait_{sender_id}", "")
-                        db_set_state(f"direct_link_value_{sender_id}", text_value)
+                        parse_supported_post_url(submitted_url)
+                    except ValueError:
+                        # لینک‌های نامرتبط با این قابلیت را بی‌سروصدا نادیده می‌گیریم.
+                        pass
+                    else:
                         tg("sendMessage", chat_id=chat_id,
-                           text="🤖 لینک دریافت شد. با کدام هوش مصنوعی پردازش شود؟\nترتیب پیشنهادی: Gemini (اصلی)، سپس SambaNova و Cloudflare.",
-                           reply_markup=direct_ai_choice_keyboard())
-                    except Exception as ex:
-                        tg("sendMessage", chat_id=chat_id, text=f"⚠️ {str(ex)}\nلینک درست را دوباره بفرست یا از صفحه اصلی برگرد.",
-                           reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
-                    continue
+                           text="🔗 لینک دریافت شد؛ دارم پست پیشنهادی رو می‌سازم. اول Groq، بعد Cloudflare و در آخر Gemini.")
+                        try:
+                            count = process_direct_post(submitted_url, provider="auto", review_chat_id=chat_id)
+                            result_text = "📝 پست پیشنهادی ناکاماایران برای بازبینی آماده شد." if count else "ℹ️ این لینک قبلاً پردازش شده یا اطلاعات کافی برای ساخت پست نداشت."
+                            tg("sendMessage", chat_id=chat_id, text=result_text, reply_markup=home_keyboard())
+                        except Exception as ex:
+                            print(f"[AUTO DIRECT LINK ERROR] {submitted_url}: {ex}", flush=True)
+                            tg("sendMessage", chat_id=chat_id,
+                               text=f"❌ ساخت پست از لینک ناموفق بود: {str(ex)[:250]}",
+                               reply_markup=home_keyboard())
+                        continue
 
                 # اگر ادمین وارد حالت اصلاح شده باشد، متن جدید فوراً منتشر می‌شود.
                 edit_row = db_get_state(f"edit_pending_{sender_id}", "")
@@ -2861,10 +2903,6 @@ def handle_telegram_updates():
                             tg("sendMessage", chat_id=chat_id, text=f"⚠️ خطای فنی هنگام بررسی منبع: {str(ex)[:200]}", reply_markup=home_keyboard())
                         continue
 
-                if re.search(r"https?://", text_value, re.I):
-                    tg("sendMessage", chat_id=chat_id,
-                       text="برای تبدیل لینک به پست، از دکمه «🔗 پست با لینک منتخب» در صفحه اصلی استفاده کن.",
-                       reply_markup=home_keyboard())
             time.sleep(1)
         except Exception as ex:
             print(f"[UPDATE POLL] {ex}", flush=True)
