@@ -479,7 +479,7 @@ def extract_tweet_video(item, description):
             return url
     return ""
 
-def fetch_news_from_feed(feed_url, timeout=(15, 60)):
+def fetch_news_from_feed(feed_url, timeout=(8, 20)):
     """دریافت پست‌های حساب X از یک نمونه RSSHub؛ بدون دانلود فایل عکس روی Render."""
     try:
         response = requests.get(
@@ -820,6 +820,29 @@ def db_set_pending_status(row_id, status):
         with conn.cursor() as cur:
             cur.execute("UPDATE news_pending SET status=%s WHERE id=%s", (status, row_id))
         conn.commit()
+
+
+def db_reject_pending(row_id):
+    """رد خبر را هم در صف و هم در آرشیو دائمی لینک‌های دیده‌شده ثبت می‌کند."""
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT source_key, post_url, status
+                FROM news_pending WHERE id=%s FOR UPDATE
+            """, (row_id,))
+            row = cur.fetchone()
+            if not row or row[2] != "pending":
+                conn.rollback()
+                return False
+            source_key, post_url, _ = row
+            cur.execute("UPDATE news_pending SET status='rejected' WHERE id=%s", (row_id,))
+            cur.execute("""
+                INSERT INTO news_seen(source_key, post_url, published_at)
+                VALUES(%s, %s, NULL)
+                ON CONFLICT(source_key, post_url) DO NOTHING
+            """, (source_key, post_url))
+        conn.commit()
+    return True
 
 
 def db_add_seen(source_key, item):
@@ -1539,12 +1562,21 @@ def get_today_unseen_items(source):
     items = fetch_source_news(source) or []
     today_tehran = datetime.now(ZoneInfo(TIMEZONE)).date()
     eligible = []
+    stats = {"today": 0, "already_recorded": 0, "missing_date": 0, "other_date": 0}
     for item in items:
         published = parse_feed_date(item.get("published"))
-        if published and published.astimezone(ZoneInfo(TIMEZONE)).date() == today_tehran:
-            if not db_is_seen_or_pending(source["key"], item["link"]):
-                eligible.append(item)
-    return eligible, len(items), today_tehran
+        if not published:
+            stats["missing_date"] += 1
+            continue
+        if published.astimezone(ZoneInfo(TIMEZONE)).date() != today_tehran:
+            stats["other_date"] += 1
+            continue
+        stats["today"] += 1
+        if db_is_seen_or_pending(source["key"], item["link"]):
+            stats["already_recorded"] += 1
+        else:
+            eligible.append(item)
+    return eligible, len(items), today_tehran, stats
 
 
 def channels_status_text():
@@ -1563,10 +1595,16 @@ def channels_status_text():
 def process_source(source, provider="gemini", review_chat_id=None):
     """یک خبر را رزرو می‌کند، با موتور انتخابی آماده بازبینی می‌سازد و از پردازش موازی تکراری جلوگیری می‌کند."""
     print(f"[NEWS] بررسی دستی @{source['account']} با {provider}", flush=True)
-    candidates, total, today_tehran = get_today_unseen_items(source)
+    candidates, total, today_tehran, filter_stats = get_today_unseen_items(source)
     print(
         f"[NEWS] تاریخ مبنا: {today_tehran.isoformat()} ({TIMEZONE})؛ "
         f"{len(candidates)} پست جدیدِ بدون سابقه (از {total} پست فید). سقف این اجرا: 1.",
+        flush=True,
+    )
+    print(
+        "[NEWS FILTER] "
+        f"امروز={filter_stats['today']} | قبلاً ثبت‌شده/ردشده/درانتظار={filter_stats['already_recorded']} | "
+        f"بدون تاریخ={filter_stats['missing_date']} | تاریخ دیگر={filter_stats['other_date']}",
         flush=True,
     )
     # بازبینی را به همان ادمینی بفرست که عملیات را آغاز کرده است؛ در غیر این صورت ادمین دوم دکمه‌ها را نمی‌بیند.
@@ -2051,8 +2089,10 @@ def reject_pending_news(row_id, callback_query):
     if not row or row[7] != "pending":
         tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="این خبر دیگر در انتظار بررسی نیست.", show_alert=True)
         return
-    db_set_pending_status(row_id, "rejected")
-    tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="خبر رد شد.")
+    if not db_reject_pending(row_id):
+        tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="این خبر دیگر در انتظار بررسی نیست.", show_alert=True)
+        return
+    tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="خبر رد شد و به آرشیو ردشده‌ها اضافه شد.")
     msg = callback_query.get("message", {})
     tg("editMessageReplyMarkup", chat_id=msg.get("chat", {}).get("id"), message_id=msg.get("message_id"), reply_markup={"inline_keyboard": []})
     tg("sendMessage", chat_id=msg.get("chat", {}).get("id"), text=f"❌ خبر شماره {row_id} رد شد.", reply_markup=home_keyboard())
