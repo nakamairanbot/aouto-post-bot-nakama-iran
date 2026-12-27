@@ -31,6 +31,7 @@ except ImportError:
 # اطلاعات حساس فقط در Environment Variables هاست قرار بگیرند.
 TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 GEMINI_KEY = os.environ.get("GEMINI_KEY", "").strip()
+GEMINI_KEY2 = os.environ.get("GEMINI_KEY2", "").strip()
 GROQ_KEY = os.environ.get("GROQ_KEY", "").strip()
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -84,6 +85,13 @@ def e(text):
     return html.escape(str(text))
 
 
+def rtl_safe_text(value):
+    """بخش‌های لاتین و عددی را ایزوله می‌کند تا جهت متن فارسی در تلگرام به‌هم نریزد."""
+    text = str(value or "")
+    ltr_run = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z0-9][A-Za-z0-9._:/@+#%&!?()\[\]{}'’\-]*)(?:[ \t]+[A-Za-z0-9][A-Za-z0-9._:/@+#%&!?()\[\]{}'’\-]*)*")
+    return ltr_run.sub(lambda match: "\u2066" + match.group(0) + "\u2069", text)
+
+
 def tg(method, **payload):
     """ارسال درخواست به Telegram Bot API."""
     try:
@@ -117,7 +125,7 @@ def tg(method, **payload):
 def format_news_caption(heading, title, body, hashtags=""):
     """قالب قدیمی ناکاماایران همراه لینک کانال و هشتگ‌های دسته‌بندی."""
     safe_heading = e(heading)
-    safe_title = e(title)
+    safe_title = e(rtl_safe_text(title))
     tags = (hashtags or "#ناکاما_ایران #انیمه").strip()
     safe_tags = e(tags)
     channel_footer = (
@@ -128,7 +136,7 @@ def format_news_caption(heading, title, body, hashtags=""):
     raw_paragraphs = [part.strip() for part in re.split(r"\n\s*\n", (body or "").strip()) if part.strip()]
 
     def compose(paragraphs):
-        body_text = "\n┄┄┄┄┄┄┄┄\n".join(e(part) for part in paragraphs)
+        body_text = "\n┄┄┄┄┄┄┄┄\n".join(e(rtl_safe_text(part)) for part in paragraphs)
         return (
             f"╭━━━━━━━━━━━━━━━━━━╮\n"
             f"   {safe_heading}\n"
@@ -1235,10 +1243,12 @@ def _next_pacific_midnight_seconds():
     return max(60, int((reset - now).total_seconds()))
 
 
-def gemini_request(payload):
-    """درخواست مقاوم‌تر به Gemini؛ تلاش مجدد با backoff برای خطاهای موقت شبکه/ظرفیت."""
+def _gemini_request_with_key(payload, api_key, key_label):
+    """درخواست مقاوم‌تر با یک کلید مشخص Gemini."""
     global GEMINI_LAST_REQUEST_AT
-    pause_until = float(db_get_state("gemini_pause_until", db_get_state("gemini_429_pause_until", "0")) or 0)
+    pause_state_key = f"gemini_pause_until_{key_label}"
+    legacy_pause = db_get_state("gemini_pause_until", db_get_state("gemini_429_pause_until", "0")) if key_label == "key1" else "0"
+    pause_until = float(db_get_state(pause_state_key, legacy_pause) or 0)
     if pause_until > time.time():
         remaining = int(pause_until - time.time())
         raise AIQuotaError(f"Gemini موقتاً متوقف است؛ حدود {remaining // 60 + 1} دقیقه دیگر.")
@@ -1255,7 +1265,7 @@ def gemini_request(payload):
             try:
                 response = requests.post(
                     GEMINI_URL,
-                    headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
                     json=payload,
                     timeout=(15, 90),
                 )
@@ -1291,8 +1301,8 @@ def gemini_request(payload):
                     reason = "محدودیت 429 با علت نامشخص"
                 if retry_after is not None:
                     cooldown = max(cooldown, retry_after)
-                db_set_state("gemini_pause_until", str(time.time() + cooldown))
-                raise AIQuotaError(f"Gemini: {reason}؛ توقف {cooldown // 60} دقیقه‌ای. {detail[:220]}")
+                db_set_state(pause_state_key, str(time.time() + cooldown))
+                raise AIQuotaError(f"Gemini ({key_label}): {reason}؛ توقف {cooldown // 60} دقیقه‌ای. {detail[:220]}")
 
             if response.status_code not in transient_statuses or attempt >= GEMINI_MAX_ATTEMPTS:
                 break
@@ -1310,6 +1320,28 @@ def gemini_request(payload):
             time.sleep(delay)
 
     return _extract_gemini_text(response)
+
+
+def gemini_request(payload):
+    """ابتدا کلید اصلی را امتحان می‌کند؛ در صورت اتمام سهمیه، به کلید دوم می‌رود."""
+    keys = [("key1", GEMINI_KEY), ("key2", GEMINI_KEY2)]
+    available = [(label, key) for label, key in keys if key]
+    if not available:
+        raise RuntimeError("هیچ‌کدام از GEMINI_KEY و GEMINI_KEY2 تنظیم نشده‌اند.")
+
+    errors = []
+    for index, (label, key) in enumerate(available):
+        try:
+            if index > 0:
+                print(f"[Gemini] کلید قبلی در دسترس نبود؛ استفاده از {label}.", flush=True)
+            return _gemini_request_with_key(payload, key, label)
+        except AIQuotaError as ex:
+            errors.append(str(ex))
+            if index == len(available) - 1:
+                raise AIQuotaError("سهمیه هر دو کلید Gemini در دسترس نیست. " + " | ".join(errors)) from ex
+            print(f"[Gemini] سهمیه کلید {label} تمام/محدود شده؛ انتقال به کلید بعدی.", flush=True)
+
+    raise AIQuotaError("کلیدهای Gemini قابل استفاده نیستند. " + " | ".join(errors))
 
 
 def groq_request(prompt):
@@ -1579,8 +1611,8 @@ def translate_source_item(source, item, provider="gemini"):
     elif provider == "cloudflare":
         raw = cloudflare_request(prompt)
     elif provider == "gemini":
-        if not GEMINI_KEY:
-            raise RuntimeError("GEMINI_KEY تنظیم نشده است.")
+        if not (GEMINI_KEY or GEMINI_KEY2):
+            raise RuntimeError("GEMINI_KEY یا GEMINI_KEY2 تنظیم نشده است.")
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048, "responseMimeType": "application/json"},
@@ -1623,7 +1655,7 @@ def review_message_text(source, item, title, body):
                         else f"🔗 <a href=\"{link}\">مشاهده پست اصلی</a>")
     return (
         f"📝 <b>بازبینی خبر | {e(source['name'])}</b>\n━━━━━━━━━━━━━━\n\n"
-        f"✨ <b>{e(title)}</b>\n\n{e(body)}\n\n━━━━━━━━━━━━━━\n"
+        f"✨ <b>{e(rtl_safe_text(title))}</b>\n\n{e(rtl_safe_text(body))}\n\n━━━━━━━━━━━━━━\n"
         f"🕒 زمان پست اصلی: {e(date_text)}\n"
         f"{source_link_line}\n\n"
         "✏️ برای اصلاح، دکمه «اصلاح متن» را بزنید و متن کامل جایگزین را ارسال کنید.\n"
@@ -2289,8 +2321,8 @@ def generate_poll_question(article, provider="gemini"):
 خروجی فقط JSON معتبر:
 {{"question":"...؟","options":["...","...","...","..."],"correct_option":0,"explanation":"..."}}"""
     if provider == "gemini":
-        if not GEMINI_KEY:
-            raise RuntimeError("GEMINI_KEY تنظیم نشده است.")
+        if not (GEMINI_KEY or GEMINI_KEY2):
+            raise RuntimeError("GEMINI_KEY یا GEMINI_KEY2 تنظیم نشده است.")
         raw = gemini_request({"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1024, "responseMimeType": "application/json"}})
     elif provider == "groq":
         raw = groq_request(prompt)
@@ -2750,7 +2782,7 @@ def start_web_server():
 def main():
     if not TOKEN:
         raise RuntimeError("BOT_TOKEN در Environment Variables تنظیم نشده است.")
-    if not any([GEMINI_KEY, GROQ_KEY, SAMBANOVA_API_KEY, (CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID)]):
+    if not any([GEMINI_KEY, GEMINI_KEY2, GROQ_KEY, SAMBANOVA_API_KEY, (CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID)]):
         raise RuntimeError("حداقل یک ارائه‌دهنده هوش مصنوعی باید تنظیم شود: Gemini، Groq، SambaNova یا هر دو متغیر Cloudflare.")
 
     db_init()
