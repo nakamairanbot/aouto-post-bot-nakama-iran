@@ -511,6 +511,11 @@ def fetch_news_from_feed(feed_url, timeout=(8, 20)):
             items = root.findall(".//{http://www.w3.org/2005/Atom}entry")
             atom = True
         if not items:
+            # RSS/Atom معتبر با صفر entry یعنی مسیر در دسترس است، اما فعلاً پستی ندارد.
+            root_tag = root.tag.rsplit("}", 1)[-1].lower()
+            if root_tag in ("rss", "feed", "rdf"):
+                print(f"[X/RSS] {feed_url.split('/')[2]} -> فید معتبر اما خالی است.", flush=True)
+                return []
             raise Exception("پاسخ دریافت شد اما هیچ آیتم RSS/Atom نداشت.")
 
         now = datetime.now(timezone.utc)
@@ -629,7 +634,9 @@ def _parse_news_json(raw):
     if not isinstance(obj, dict):
         return None
     title = re.sub(r"\s+", " ", str(obj.get("title", ""))).strip()
-    body = re.sub(r"\s+", " ", str(obj.get("summary", ""))).strip()
+    body_raw = str(obj.get("summary", "")).replace("\r\n", "\n").replace("\r", "\n")
+    body = "\n".join(re.sub(r"[ \t]+", " ", line).strip() for line in body_raw.splitlines()).strip()
+    body = re.sub(r"\n{3,}", "\n\n", body)
     if not title or not body:
         return None
 
@@ -1045,12 +1052,15 @@ def fetch_news_from_fxtwitter(account):
         f"https://fxtwitter.com/{account}/feed.atom.xml",
         f"https://fixupx.com/{account}/feed.atom.xml",
     ]
+    reachable = False
     for feed_url in feed_urls:
         items = fetch_news_from_feed(feed_url, timeout=(8, 18))
-        if items:
-            print(f"[FxTwitter RSS] @{account}: دریافت موفق از {feed_url.split('/')[2]}.", flush=True)
-            return items
-    return None
+        if items is not None:
+            reachable = True
+            if items:
+                print(f"[FxTwitter RSS] @{account}: دریافت موفق از {feed_url.split('/')[2]}.", flush=True)
+                return items
+    return [] if reachable else None
 
 
 # نمونه‌های Nitter/Teapaw که وضعیت عمومی آن‌ها در tracker بررسی می‌شود.
@@ -1068,13 +1078,16 @@ NITTER_INSTANCES = [
 
 def fetch_news_from_nitter(account):
     """تلاش محدود و ترتیبی برای RSS نمونه‌های عمومی Nitter/Teapaw."""
+    reachable = False
     for instance in NITTER_INSTANCES:
         feed_url = f"{instance.rstrip('/')}/{account}/rss"
         items = fetch_news_from_feed(feed_url, timeout=(6, 12))
-        if items:
-            print(f"[Nitter RSS] @{account}: دریافت موفق از {instance}.", flush=True)
-            return items
-    return None
+        if items is not None:
+            reachable = True
+            if items:
+                print(f"[Nitter RSS] @{account}: دریافت موفق از {instance}.", flush=True)
+                return items
+    return [] if reachable else None
 
 
 # فیدهای وب‌سایت‌های رسمی همان ناشر؛ فقط جایگزین پشتیبان X هستند.
@@ -1087,14 +1100,17 @@ OFFICIAL_NEWS_FEEDS = {
 
 def fetch_news_from_official_site(source):
     """دریافت RSS وب‌سایت رسمی ناشر به‌عنوان آخرین پشتیبان رایگان."""
+    reachable = False
     for feed_url in OFFICIAL_NEWS_FEEDS.get(source.get("key"), []):
         items = fetch_news_from_feed(feed_url, timeout=(8, 20))
-        if items:
-            for item in items:
-                item["source"] = source.get("name", "وب‌سایت رسمی")
-            print(f"[Official RSS] {source.get('key')}: دریافت موفق از {feed_url}.", flush=True)
-            return items
-    return None
+        if items is not None:
+            reachable = True
+            if items:
+                for item in items:
+                    item["source"] = source.get("name", "وب‌سایت رسمی")
+                print(f"[Official RSS] {source.get('key')}: دریافت موفق از {feed_url}.", flush=True)
+                return items
+    return [] if reachable else None
 
 
 def fetch_source_news(source, route_params=None):
@@ -1106,7 +1122,9 @@ def fetch_source_news(source, route_params=None):
         route_candidates.append("forceWebApi=1&includeReplies=0&includeRts=0")
 
     all_items = None
-    # لایه اول: آینه‌های RSSHub؛ پاسخ خالی نیز نباید مانع امتحان آینه بعدی شود.
+    source_reachable = False
+
+    # لایه اول: آینه‌های RSSHub؛ پاسخ خالی نیز باعث بررسی آینه‌های بعدی می‌شود.
     for route_index, candidate_route in enumerate(route_candidates):
         X_FEED_PATH = f"/twitter/user/{X_ACCOUNT}/{candidate_route}"
         if route_index > 0:
@@ -1117,36 +1135,71 @@ def fetch_source_news(source, route_params=None):
         for instance in RSSHUB_INSTANCES:
             url = instance.rstrip("/") + X_FEED_PATH
             items = fetch_news_from_feed(url)
-            if items:
-                all_items = items
-                break
+            if items is not None:
+                source_reachable = True
+                if items:
+                    all_items = items
+                    break
         if all_items:
             break
 
-    # لایه دوم: نمونه‌های عمومی Nitter/Teapaw با مسیر RSS استاندارد.
+    # لایه دوم: نمونه‌های عمومی Nitter/Teapaw.
     if not all_items:
         print(f"[Nitter] بررسی نمونه‌های عمومی برای @{X_ACCOUNT}.", flush=True)
-        all_items = fetch_news_from_nitter(X_ACCOUNT)
+        fallback_items = fetch_news_from_nitter(X_ACCOUNT)
+        if fallback_items is not None:
+            source_reachable = True
+            if fallback_items:
+                all_items = fallback_items
 
-    # لایه سوم: فیدهای RSS/Atom رسمی FxEmbed، بدون پارامترهای غیرضروری.
+    # لایه سوم: فیدهای FxTwitter.
     if not all_items:
         print(f"[FxTwitter RSS] بررسی فیدهای جایگزین برای @{X_ACCOUNT}.", flush=True)
-        all_items = fetch_news_from_fxtwitter(X_ACCOUNT)
+        fallback_items = fetch_news_from_fxtwitter(X_ACCOUNT)
+        if fallback_items is not None:
+            source_reachable = True
+            if fallback_items:
+                all_items = fallback_items
 
-    # لایه چهارم: وب‌سایت رسمی همان ناشر، در صورت وجود فید معتبر.
+    # لایه چهارم: وب‌سایت رسمی همان ناشر.
     if not all_items:
         print(f"[Official RSS] بررسی وب‌سایت رسمی برای دسته {source.get('key')}.", flush=True)
-        all_items = fetch_news_from_official_site(source)
+        fallback_items = fetch_news_from_official_site(source)
+        if fallback_items is not None:
+            source_reachable = True
+            if fallback_items:
+                all_items = fallback_items
 
     if not all_items:
+        if source_reachable:
+            print(
+                f"[X/NEWS] حداقل یکی از مسیرهای دریافت برای @{X_ACCOUNT} سالم بود، "
+                "اما هیچ پست قابل‌استفاده‌ای برنگرداند.", flush=True,
+            )
+            return []
         print(
-            f"[X/NEWS] تمام مسیرهای رایگان برای @{X_ACCOUNT} ناموفق یا خالی بودند؛ "
-            "هیچ خبری برای پردازش وجود ندارد.", flush=True,
+            f"[X/NEWS] تمام مسیرهای رایگان برای @{X_ACCOUNT} ناموفق بودند؛ "
+            "دریافت منبع خبری ممکن نشد.", flush=True,
         )
-        return []
+        return None
 
     all_items.sort(key=lambda x: x.get("published", ""))
     return all_items
+
+class NoNewPostsError(RuntimeError):
+    """منبع بررسی شده اما پست تازه و واجد شرایطی ندارد."""
+
+
+class SourceUnavailableError(RuntimeError):
+    """تمام مسیرهای دریافت منبع خبری ناموفق بوده‌اند."""
+
+
+class AIProcessingError(RuntimeError):
+    """هوش مصنوعی نتوانسته پست دریافت‌شده را پردازش کند."""
+
+
+class UnverifiedNewsError(RuntimeError):
+    """مدل محتوا را فاقد خبر قابل‌تأیید تشخیص داده است؛ خطای فنی نیست."""
 
 
 class AIQuotaError(RuntimeError):
@@ -1489,29 +1542,32 @@ def translate_source_item(source, item, provider="gemini"):
     published = parse_feed_date(item.get("published"))
     published_local = published.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y-%m-%d %H:%M") if published else "نامشخص"
     prompt = f"""
-تو دبیر و مترجم خبری حرفه‌ای کانال تلگرامی «ناکاما ایران» هستی. خروجی باید آماده انتشار، دقیق، روان و بدون حاشیه باشد.
+تو دبیر خلاق، دقیق و خوش‌سلیقه کانال تلگرامی «ناکاما ایران» هستی؛ رسانه‌ای درباره انیمه، فیلم و سریال.
+
 دسته خبر: {source['name']}
 حساب/بستر منبع: {source['account']}
 عنوان اصلی پست: {item['title']}
 متن اصلی پست: {item['description']}
 زمان انتشار: {published_local}
 
-وظیفه:
-1) محتوای منبع را کامل بفهم و سپس به فارسی طبیعی، حرفه‌ای و خوش‌خوان بازنویسی/ترجمه کن؛ ترجمه کلمه‌به‌کلمه و ماشینی ننویس.
-2) یک تیتر کوتاه، جذاب، دقیق و غیرتکراری بنویس که اصل اتفاق را روشن کند. تیتر نباید عیناً در متن summary تکرار شود یا با اغراق، اهمیت خبر را بیشتر از واقعیت نشان دهد.
-3) متن summary را مثل یک پست خبری آماده انتشار تنظیم کن، نه یک خلاصه خشک. اطلاعات مرتبط را به ترتیب اهمیت بچین و در صورت وجود چند محور مستقل، آن‌ها را با بخش‌های کوتاه و موضوعی از هم جدا کن.
-4) اگر منبع چند نوع اطلاعات دارد، از زیرعنوان‌های کوتاه و مرتبط استفاده کن؛ برای نمونه «🔎 جزئیات ماجرا»، «📖 درباره اثر»، «🎬 زمان انتشار» یا «📊 آمار و رتبه‌بندی». فقط عنوان‌هایی را به کار ببر که واقعاً با اطلاعات منبع پُر می‌شوند؛ این مثال‌ها را عیناً و بی‌دلیل تکرار نکن.
-5) بخش‌بندی را به‌زور به خبرهای کوتاه تحمیل نکن. اگر منبع فقط یک خبر ساده دارد، آن را در یک یا دو پاراگراف منسجم بنویس. اگر چند جزئیات یا محور مهم دارد، از ۲ تا ۴ بخش کوتاه استفاده کن. هر بخش باید اطلاعات تازه و مفید داشته باشد، نه تکرار بخش قبلی.
-6) در صورت وجود اطلاعات کافی، علاوه بر اصل اتفاق، زمینه یا اهمیت آن را نیز توضیح بده؛ مثلاً مشخص کن رتبه‌بندی مربوط به چیست، یک اثر چه ویژگی‌ای دارد یا یک اعلامیه چه پیامدی دارد. اگر منبع این زمینه را ارائه نکرده، ابهام را حفظ کن و چیزی از خودت نساز.
-7) نام رسمی انیمه‌ها، فیلم‌ها، سریال‌ها، اشخاص، شخصیت‌ها، استودیوها و آثار را تا حد امکان با املای اصلی حفظ کن. اعداد، تاریخ‌ها، نام رویدادها و جزئیات مهم را دقیق نگه دار.
-8) هیچ رویداد، تاریخ، نقل‌قول، دلیل، واکنش، اسم، رتبه یا جزئیاتی را که در منبع یا داده‌های صریح آن وجود ندارد اختراع نکن. اگر منبع کوتاه است، فقط همان اطلاعات قطعی را با نثر روان بیان کن؛ برای طولانی‌تر کردن متن اطلاعات جعلی نساز.
-9) برای زیبایی بصری، از ۲ تا ۵ ایموجی مرتبط و متنوع در کل summary استفاده کن؛ ایموجی را در ابتدای بخش یا کنار موضوع مربوط قرار بده. از ردیف‌کردن ایموجی‌ها، تکرار بی‌دلیل آن‌ها و تزئینات نامرتبط خودداری کن.
-10) بین بخش‌های مستقل یک خط جداکننده کوتاه مثل «┄┄┄┄┄┄┄┄» قرار بده تا متن در تلگرام خوش‌خوان باشد. از Markdown، تگ HTML، بولد، هشتگ، لینک، معرفی کانال و امضای تبلیغاتی استفاده نکن. متن را موجز نگه دار و از توضیحات تکراری پرهیز کن.
-11) از مقدمه‌های کلیشه‌ای، نظر شخصی، منبع‌نویسی و عبارت‌هایی مثل «طبق گزارش‌ها» مگر آنکه در متن منبع آمده باشد، خودداری کن.
-12) اگر پست صرفاً تبلیغ، لینک بدون توضیح، متن نامفهوم یا فاقد خبر قابل‌تأیید است، دقیقاً NO_VERIFIED_NEWS برگردان.
+مأموریت: از اطلاعات واقعی منبع، یک پست فارسی جذاب و آماده انتشار بساز؛ نه ترجمه ماشینی و نه گزارش اداری.
+
+اصول نگارش:
+1) اصل خبر را بفهم و مهم‌ترین اتفاق را در تیتر کوتاه، روشن و کنجکاوی‌برانگیز بیان کن. از تیترهای کلیشه‌ای مثل «خبر جدیدی منتشر شد» دوری کن.
+2) شروع متن را متنوع و طبیعی بنویس. در صورت تناسب، با خود اتفاق، یک نکته مهم یا جزئیات جالب شروع کن. از عبارت‌های تکراری مثل «طرفداران بالاخره...» در همه خبرها استفاده نکن.
+3) نثر زنده، روان و حرفه‌ای اما صمیمی باشد. از لحن خشک روابط عمومی، ترجمه کلمه‌به‌کلمه و جمله‌های بی‌روح دوری کن.
+4) اطلاعات را با ریتم خوب بچین: اصل اتفاق، جزئیات مهم، سپس زمینه یا اهمیت آن فقط اگر منبع پشتیبانی می‌کند. خبر کوتاه را بی‌دلیل کش نده.
+5) اگر منبع چند نکته مستقل دارد، از ۲ تا ۴ بخش کوتاه با زیرعنوان‌های متناسب و متنوع استفاده کن. اگر خبر ساده است، یک یا دو پاراگراف کافی است. زیرعنوان‌ها را برای هر خبر متناسب بساز.
+6) جزئیات جذاب خود منبع را حفظ کن: نام اثر، سازنده، استودیو، تاریخ، پلتفرم، آمار، رتبه و نقل‌قول. نام رسمی آثار و اشخاص را با املای اصلی نگه دار.
+7) هیچ اسم، تاریخ، دلیل، واکنش، نقل‌قول، آمار، رتبه یا جزئیاتی را جعل نکن. تحلیل و حدس را به‌عنوان واقعیت ننویس.
+8) متن را خوش‌خوان و قابل اسکن بنویس. از پاراگراف‌های کوتاه، فاصله مناسب و در صورت نیاز جداکننده «┄┄┄┄┄┄┄┄» استفاده کن. ۱ تا ۴ ایموجی مرتبط کافی است؛ ایموجی تزئینی نچین.
+9) ساختار و شروع همه پست‌ها نباید یکسان باشد. تنوع طبیعی ایجاد کن، نه تنوع تصنعی.
+10) از مقدمه بی‌فایده، نتیجه‌گیری کلیشه‌ای، نظر شخصی، منبع‌نویسی و عبارت «طبق گزارش‌ها» خودداری کن.
+11) summary را حدود ۱۰۰۰ نویسه یا کمتر نگه دار و مهم‌ترین اطلاعات را حفظ کن. هشتگ، لینک و امضای کانال اضافه نکن؛ قالب انتشار در مرحله بعد اضافه می‌شود.
+12) تبلیغ صرف، لینک بی‌توضیح، متن نامفهوم یا محتوای فاقد خبر قابل‌تأیید را دقیقاً با NO_VERIFIED_NEWS پاسخ بده. کوتاه بودن متن به‌تنهایی دلیل رد خبر نیست؛ اگر یک واقعیت روشن دارد، همان را دقیق و جذاب بنویس.
 
 خروجی فقط یک JSON معتبر و بدون Markdown باشد:
-{{"title":"تیتر فارسی دقیق و جذاب","summary":"متن خبری روان و وفادار به منبع"}}
+{{"title":"تیتر فارسی دقیق و جذاب","summary":"متن خبری با پاراگراف‌بندی و خط جدید در صورت نیاز"}}
 """.strip()
     if provider == "groq":
         raw = groq_request(prompt)
@@ -1763,7 +1819,12 @@ def process_direct_post(post_url, provider="gemini", review_chat_id=None):
 
 
 def get_today_unseen_items(source):
-    items = fetch_source_news(source) or []
+    items = fetch_source_news(source)
+    if items is None:
+        raise SourceUnavailableError(
+            f"هیچ‌یک از مسیرهای دریافت برای @{source['account']} پاسخ معتبر ندادند؛ "
+            "مشکل از RSS یا دسترسی به منبع خبری است."
+        )
     today_tehran = datetime.now(ZoneInfo(TIMEZONE)).date()
     eligible = []
     stats = {"today": 0, "already_recorded": 0, "missing_date": 0, "other_date": 0}
@@ -1835,7 +1896,9 @@ def process_source(source, provider="gemini", review_chat_id=None):
     if not review_chat:
         raise RuntimeError("برای دریافت پست‌های بازبینی، REVIEW_CHAT_ID یا ADMIN_USER_IDS باید تنظیم باشد.")
     if not candidates:
-        return 0
+        raise NoNewPostsError(
+            f"منبع @{source['account']} بررسی شد، اما پست تازه و واجد شرایطی برای امروز پیدا نشد."
+        )
 
     item = candidates[0]
     row_id = db_claim_news(source, item, review_chat)
@@ -1843,12 +1906,20 @@ def process_source(source, provider="gemini", review_chat_id=None):
         print(f"[NEWS] این لینک قبلاً توسط یک موتور دیگر رزرو/پردازش شده است: {item['link']}", flush=True)
         return 0
     try:
-        translated = translate_source_item(source, item, provider=provider)
+        try:
+            translated = translate_source_item(source, item, provider=provider)
+        except Exception as ex:
+            raise AIProcessingError(
+                f"پست دریافت شد، اما موتور {provider} در پردازش آن خطا داد: {ex}"
+            ) from ex
+
         if translated is None:
-            print(f"[NEWS] محتوای قابل ترجمه نبود؛ رد شد: {item['link']}", flush=True)
+            print(f"[NEWS] محتوای قابل‌تأیید نبود؛ رد شد: {item['link']}", flush=True)
             db_set_pending_status(row_id, "rejected")
             db_add_seen(source["key"], item)
-            return 0
+            raise UnverifiedNewsError(
+                f"موتور {provider} این پست را خبر قابل‌تأیید تشخیص نداد؛ پست به‌عنوان خبر منتشر نمی‌شود."
+            )
 
         completion = db_complete_claim(row_id, translated['title'], translated['summary'])
         if completion == "duplicate":
@@ -1883,10 +1954,9 @@ def process_source(source, provider="gemini", review_chat_id=None):
             conn.commit()
         print(f"[NEWS] خبر {row_id} برای بازبینی ارسال شد؛ موتورهای دیگر این لینک را دوباره پردازش نمی‌کنند.", flush=True)
         return 1
-    except AIQuotaError as ex:
-        db_set_pending_status(row_id, "failed")
-        print(f"[NEWS BATCH STOP] @{source['account']} {item.get('link')}: {ex}", flush=True)
-        return 0
+    except UnverifiedNewsError:
+        # این ردِ محتوایی است، نه خطای فنی؛ وضعیت rejected و سابقه خبر حفظ می‌شود.
+        raise
     except Exception as ex:
         # خطای فنی اجازه می‌دهد بعداً همان خبر دوباره تلاش شود؛ تا آن زمان خبر به موتور دیگری واگذار نمی‌شود.
         try:
@@ -2475,11 +2545,20 @@ def handle_telegram_updates():
                                 tg("sendMessage", chat_id=chat_id, text=f"🔎 بررسی {source['name']} با {provider} شروع شد...", reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
                                 try:
                                     count = process_source(source, provider=provider, review_chat_id=chat_id)
-                                    result_text = "📝 یک پست برای بازبینی آماده شد." if count else "ℹ️ پست واجد شرایطی پیدا نشد یا پردازش هوش مصنوعی متوقف شد."
+                                    result_text = "📝 یک پست برای بازبینی آماده شد." if count else "ℹ️ این پست قبلاً رزرو یا پردازش شده است."
                                     tg("sendMessage", chat_id=chat_id, text=result_text, reply_markup=home_keyboard())
+                                except NoNewPostsError as ex:
+                                    tg("sendMessage", chat_id=chat_id, text=f"📭 {ex}", reply_markup=home_keyboard())
+                                except SourceUnavailableError as ex:
+                                    tg("sendMessage", chat_id=chat_id, text=f"⚠️ مشکل از دریافت منبع خبری است، نه هوش مصنوعی.\n{str(ex)[:250]}", reply_markup=home_keyboard())
+                                except AIProcessingError as ex:
+                                    print(f"[AI PROCESSING ERROR] {key}/{provider}: {ex}", flush=True)
+                                    tg("sendMessage", chat_id=chat_id, text=f"🤖 هوش مصنوعی در پردازش این پست با مشکل مواجه شد.\nموتور: {provider}\n{str(ex)[:250]}", reply_markup=home_keyboard())
+                                except UnverifiedNewsError as ex:
+                                    tg("sendMessage", chat_id=chat_id, text=f"🔎 {ex}", reply_markup=home_keyboard())
                                 except Exception as ex:
                                     print(f"[SOURCE ERROR] {key}/{provider}: {ex}", flush=True)
-                                    tg("sendMessage", chat_id=chat_id, text=f"❌ اجرای {provider} ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
+                                    tg("sendMessage", chat_id=chat_id, text=f"⚠️ خطای فنی هنگام اجرای خبر: {str(ex)[:250]}", reply_markup=home_keyboard())
                     else:
                         match = re.fullmatch(r"(approve_news|reject_news|edit_news):(\d+)", data_value)
                         if match:
@@ -2569,10 +2648,20 @@ def handle_telegram_updates():
                         tg("sendMessage", chat_id=chat_id, text=f"🔎 بررسی {source['name']} شروع شد...")
                         try:
                             count = process_source(source, review_chat_id=chat_id)
-                            tg("sendMessage", chat_id=chat_id, text="📝 پست برای بازبینی آماده شد." if count else "ℹ️ پست واجد شرایطی پیدا نشد.", reply_markup=home_keyboard())
+                            result_text = "📝 پست برای بازبینی آماده شد." if count else "ℹ️ این پست قبلاً رزرو یا پردازش شده است."
+                            tg("sendMessage", chat_id=chat_id, text=result_text, reply_markup=home_keyboard())
+                        except NoNewPostsError as ex:
+                            tg("sendMessage", chat_id=chat_id, text=f"📭 {ex}", reply_markup=home_keyboard())
+                        except SourceUnavailableError as ex:
+                            tg("sendMessage", chat_id=chat_id, text=f"⚠️ مشکل از دریافت منبع خبری است، نه هوش مصنوعی.\n{str(ex)[:250]}", reply_markup=home_keyboard())
+                        except AIProcessingError as ex:
+                            print(f"[AI PROCESSING ERROR] {command}: {ex}", flush=True)
+                            tg("sendMessage", chat_id=chat_id, text=f"🤖 هوش مصنوعی در پردازش پست با مشکل مواجه شد.\n{str(ex)[:250]}", reply_markup=home_keyboard())
+                        except UnverifiedNewsError as ex:
+                            tg("sendMessage", chat_id=chat_id, text=f"🔎 {ex}", reply_markup=home_keyboard())
                         except Exception as ex:
                             print(f"[COMMAND ERROR] {command}: {ex}", flush=True)
-                            tg("sendMessage", chat_id=chat_id, text="❌ خطا هنگام بررسی منبع.", reply_markup=home_keyboard())
+                            tg("sendMessage", chat_id=chat_id, text=f"⚠️ خطای فنی هنگام بررسی منبع: {str(ex)[:200]}", reply_markup=home_keyboard())
                         continue
 
                 if re.search(r"https?://", text_value, re.I):
