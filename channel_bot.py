@@ -1408,9 +1408,28 @@ def translate_source_item(source, item, provider="gemini"):
         raw = gemini_request(payload)
     else:
         raise ValueError("ارائه‌دهنده هوش مصنوعی ناشناخته است.")
-    parsed = _parse_news_json(raw)
-    if "NO_VERIFIED_NEWS" in raw or parsed is None:
+    # رد صریح مدل با خطای قالب JSON یکی نیست؛ این دو را جدا ثبت می‌کنیم.
+    if "NO_VERIFIED_NEWS" in raw.upper():
+        print(
+            f"[AI NEWS FILTER] موتور={provider} | منبع=@{source.get('account', 'unknown')} | "
+            f"مدل خبر را فاقد اطلاعات قابل‌تأیید تشخیص داد | "
+            f"عنوان={clean_html(item.get('title', ''))[:180]} | "
+            f"طول متن منبع={len(item.get('description', '') or '')} | "
+            f"نمونه متن={clean_html(item.get('description', ''))[:350]}",
+            flush=True,
+        )
         return None
+
+    parsed = _parse_news_json(raw)
+    if parsed is None:
+        # خروجی نامعتبر مدل نباید به‌عنوان خبر بی‌ارزش رد و برای همیشه آرشیو شود.
+        # خطا به process_source می‌رسد تا وضعیت failed ثبت شود و امکان تلاش مجدد بماند.
+        raise RuntimeError(
+            f"{provider} خروجی JSON معتبرِ خبر نداد؛ خبر رد دائمی نشد. "
+            f"عنوان منبع={clean_html(item.get('title', ''))[:160]} | "
+            f"طول متن منبع={len(item.get('description', '') or '')} | "
+            f"نمونه پاسخ مدل={str(raw)[:500]}"
+        )
     return parsed
 
 
