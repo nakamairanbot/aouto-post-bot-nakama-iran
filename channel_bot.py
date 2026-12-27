@@ -1583,6 +1583,13 @@ def cloudflare_request(prompt):
 def translate_source_item(source, item, provider="gemini"):
     published = parse_feed_date(item.get("published"))
     published_local = published.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y-%m-%d %H:%M") if published else "نامشخص"
+    evidence_limit = (
+        "\n\nمحدودیت مهم منبع: فقط عنوان و نام کانال ویدئو در دسترس است و توضیحات/متن ویدئو دریافت نشده. "
+        "اگر خود عنوان یک خبر یا واقعیت روشن و قابل‌فهم را بیان نمی‌کند، دقیقاً NO_VERIFIED_NEWS بده. "
+        "به هیچ وجه محتوای ویدئو، اتفاقات، علت‌ها یا جزئیات آن را از روی عنوان حدس نزن. "
+        "اگر عنوان به‌تنهایی خبر روشنی دارد، فقط همان را در یک متن بسیار کوتاه بازنویسی کن."
+        if item.get("metadata_only") else ""
+    )
     prompt = f"""
 تو دبیر خلاق، دقیق و خوش‌سلیقه کانال تلگرامی «ناکاما ایران» هستی؛ رسانه‌ای درباره انیمه، فیلم و سریال.
 
@@ -1590,7 +1597,7 @@ def translate_source_item(source, item, provider="gemini"):
 حساب/بستر منبع: {source['account']}
 عنوان اصلی پست: {item['title']}
 متن اصلی پست: {item['description']}
-زمان انتشار: {published_local}
+زمان انتشار: {published_local}{evidence_limit}
 
 مأموریت: از اطلاعات واقعی منبع، یک پست فارسی جذاب و آماده انتشار بساز؛ نه ترجمه ماشینی و نه گزارش اداری.
 
@@ -1670,48 +1677,130 @@ def review_message_text(source, item, title, body):
     )
 
 
-def fetch_instagram_post_metadata(post_url):
-    """تلاش برای دریافت متن و رسانه یک پست عمومی اینستاگرام از متادیتای صفحه."""
-    response = requests.get(
-        post_url,
-        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
-                 "Accept-Language": "en-US,en;q=0.9"},
-        timeout=30,
-    )
-    response.raise_for_status()
+def _extract_page_metadata(page_html):
+    """استخراج متادیتای Open Graph، Twitter Card و JSON-LD از HTML."""
     metadata = {}
-    for tag in re.findall(r"<meta\b[^>]*>", response.text, flags=re.I):
-        attrs = {k.lower(): html.unescape(v) for k, v in re.findall(r'([\w:-]+)=["\'](.*?)["\']', tag)}
-        key = attrs.get("property") or attrs.get("name")
-        if key:
-            metadata[key.lower()] = attrs.get("content", "")
-    title = metadata.get("og:title", "Instagram post")
-    description = metadata.get("og:description") or metadata.get("description") or title
-    image_url = metadata.get("og:image", "")
-    video_url = metadata.get("og:video") or metadata.get("og:video:secure_url") or ""
-    if len(clean_html(description)) < 20 and not image_url and not video_url:
-        raise RuntimeError("اینستاگرام اطلاعات عمومی پست را برنگرداند؛ احتمالاً ورود به حساب یا دسترسی خاص لازم است.")
+    for tag in re.findall(r"<meta\b[^>]*>", page_html or "", flags=re.I):
+        attrs = {
+            key.lower(): html.unescape(value)
+            for key, value in re.findall(r"([\w:-]+)=[\"\'](.*?)[\"\']", tag, flags=re.I)
+        }
+        key = (attrs.get("property") or attrs.get("name") or attrs.get("itemprop") or "").lower()
+        if key and attrs.get("content"):
+            metadata[key] = attrs["content"]
+
+    # بعضی صفحات اطلاعات را فقط در JSON-LD قرار می‌دهند.
+    if not metadata.get("og:description") and not metadata.get("description"):
+        for raw_json in re.findall(
+            r'<script\b[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+            page_html or "", flags=re.I | re.S,
+        ):
+            try:
+                payload = json.loads(html.unescape(raw_json.strip()))
+            except Exception:
+                continue
+            candidates = payload if isinstance(payload, list) else [payload]
+            for candidate in candidates:
+                if not isinstance(candidate, dict):
+                    continue
+                metadata.setdefault("og:title", candidate.get("headline") or candidate.get("name") or "")
+                metadata.setdefault("og:description", candidate.get("description") or "")
+                image = candidate.get("thumbnailUrl") or candidate.get("image")
+                if isinstance(image, list):
+                    image = image[0] if image else ""
+                if isinstance(image, dict):
+                    image = image.get("url", "")
+                metadata.setdefault("og:image", image or "")
+                metadata.setdefault("article:published_time", candidate.get("datePublished") or "")
+    return metadata
+
+
+def fetch_instagram_post_metadata(post_url):
+    """دریافت متادیتای پست عمومی اینستاگرام با چند مسیر؛ بدون فرض خصوصی‌بودن لینک."""
+    clean_url = post_url.split("?")[0].rstrip("/") + "/"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Referer": "https://www.instagram.com/",
+    }
+    # صفحه اصلی و صفحه embed گاهی خروجی‌های متفاوتی می‌دهند.
+    urls_to_try = [clean_url, clean_url + "embed/captioned/"]
+    last_error = None
+    merged = {}
+    for candidate_url in urls_to_try:
+        try:
+            response = requests.get(candidate_url, headers=headers, timeout=(12, 25), allow_redirects=True)
+            if response.status_code in (401, 403, 404, 429):
+                last_error = f"HTTP {response.status_code} از Instagram"
+                continue
+            response.raise_for_status()
+            page_meta = _extract_page_metadata(response.text)
+            for key, value in page_meta.items():
+                if value and not merged.get(key):
+                    merged[key] = value
+            # اگر کپشن یا تصویر به دست آمد، درخواست اضافه لازم نیست.
+            if (merged.get("og:description") or merged.get("description")) and merged.get("og:image"):
+                break
+        except Exception as ex:
+            last_error = str(ex)
+            print(f"[INSTAGRAM FETCH] {candidate_url}: {ex}", flush=True)
+
+    title = clean_html(merged.get("og:title") or merged.get("twitter:title") or "")
+    description = clean_html(
+        merged.get("og:description") or merged.get("description") or
+        merged.get("twitter:description") or ""
+    )
+    image_url = merged.get("og:image") or merged.get("twitter:image") or ""
+    video_url = (merged.get("og:video:secure_url") or merged.get("og:video") or
+                 merged.get("twitter:player:stream") or "")
+    if not description and not image_url and not video_url:
+        raise RuntimeError(
+            "اینستاگرام به درخواست ربات اطلاعات پست را برنگرداند. "
+            "این خطا عمومی یا خصوصی بودن لینک را مشخص نمی‌کند؛ ممکن است محدودیت موقت، "
+            f"محدودیت دسترسی هاست یا تغییر ساختار صفحه باشد. جزئیات: {last_error or 'متادیتا پیدا نشد'}"
+        )
+    # وجود صرف تصویر برای نوشتن خبر کافی نیست؛ از مدل نمی‌خواهیم محتوای تصویر را حدس بزند.
+    if len(description) < 20:
+        raise RuntimeError(
+            "صفحه اینستاگرام دریافت شد، اما کپشن/متن قابل‌استناد کافی در دسترس نبود. "
+            "لینک لزوماً خصوصی نیست؛ برای جلوگیری از ساخت خبر حدسی، پردازش متوقف شد."
+        )
     return {
-        "title": clean_html(title)[:500] or "Instagram post",
-        "description": clean_html(description)[:3000] or clean_html(title)[:3000],
-        "link": post_url,
-        "published": datetime.now(timezone.utc).isoformat(),
+        "title": title[:500] or "Instagram post",
+        "description": description[:5000],
+        "link": clean_url,
+        "published": merged.get("article:published_time") or datetime.now(timezone.utc).isoformat(),
         "source": "Instagram",
         "image_urls": [image_url] if image_url.startswith("https://") else [],
         "video_url": video_url if video_url.startswith("https://") else "",
     }
 
 
-
 def fetch_youtube_video_metadata(video_id):
-    """Fetch public YouTube metadata without downloading the audiovisual file."""
+    """دریافت اطلاعات عمومی یوتیوب؛ عنوان معتبر به‌تنهایی باعث خطای لینک خصوصی نمی‌شود."""
     canonical = f"https://www.youtube.com/watch?v={video_id}"
     title, channel, description = "", "YouTube", ""
     thumbnail = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+    published = ""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    # مسیر اول: oEmbed رسمی یوتیوب (عنوان، کانال و تصویر بندانگشتی).
     try:
-        response = requests.get("https://www.youtube.com/oembed",
+        response = requests.get(
+            "https://www.youtube.com/oembed",
             params={"url": canonical, "format": "json"},
-            headers={"User-Agent": "Mozilla/5.0 NakamaIranBot/1.0"}, timeout=(10, 20))
+            headers=headers, timeout=(10, 20),
+        )
         response.raise_for_status()
         data = response.json()
         title = clean_html(data.get("title", ""))
@@ -1719,32 +1808,50 @@ def fetch_youtube_video_metadata(video_id):
         thumbnail = data.get("thumbnail_url") or thumbnail
     except Exception as ex:
         print(f"[YOUTUBE OEMBED] {video_id}: {ex}", flush=True)
-    try:
-        response = requests.get(canonical,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36", "Accept-Language": "en-US,en;q=0.9"},
-            timeout=(12, 25))
-        response.raise_for_status()
-        meta = {}
-        for tag in re.findall(r"<meta\b[^>]*>", response.text, flags=re.I):
-            attrs = {k.lower(): html.unescape(v) for k, v in re.findall(r"([\w:-]+)=[\"'](.*?)[\"']", tag)}
-            key = attrs.get("property") or attrs.get("name")
-            if key:
-                meta[key.lower()] = attrs.get("content", "")
-        title = title or clean_html(meta.get("og:title", ""))
-        description = clean_html(meta.get("og:description") or meta.get("description") or "")
-        thumbnail = meta.get("og:image") or thumbnail
-        channel = clean_html(meta.get("author") or channel) or "YouTube"
-    except Exception as ex:
-        print(f"[YOUTUBE PAGE] {video_id}: {ex}", flush=True)
+
+    # مسیر دوم: متادیتای صفحه watch؛ در صورت شکست، زبان صفحه را هم تغییر می‌دهیم.
+    for page_url in (canonical, canonical + "&hl=en"):
+        try:
+            response = requests.get(page_url, headers=headers, timeout=(12, 25))
+            response.raise_for_status()
+            meta = _extract_page_metadata(response.text)
+            title = title or clean_html(meta.get("og:title") or meta.get("twitter:title") or "")
+            description = description or clean_html(
+                meta.get("og:description") or meta.get("description") or
+                meta.get("twitter:description") or ""
+            )
+            thumbnail = meta.get("og:image") or meta.get("twitter:image") or thumbnail
+            channel = clean_html(meta.get("author") or channel) or "YouTube"
+            published = meta.get("datePublished") or meta.get("uploadDate") or published
+            if title and len(description) >= 30:
+                break
+        except Exception as ex:
+            print(f"[YOUTUBE PAGE] {page_url}: {ex}", flush=True)
+
     if not title:
-        raise RuntimeError("اطلاعات عمومی این ویدئوی YouTube دریافت نشد؛ ممکن است ویدئو خصوصی، حذف‌شده یا محدود باشد.")
-    if len(description) < 30:
-        raise RuntimeError("عنوان ویدئو دریافت شد، اما توضیحات عمومی کافی برای ساخت خبر وجود ندارد؛ برای جلوگیری از تولید اطلاعات حدسی، این لینک پردازش نشد.")
-    return {"title": title[:500], "description": description[:5000],
-            "link": canonical, "published": datetime.now(timezone.utc).isoformat(),
-            "source": f"YouTube / {channel}",
-            "image_urls": [thumbnail] if thumbnail.startswith("https://") else [],
-            "video_url": ""}
+        raise RuntimeError(
+            "اطلاعات ویدئوی YouTube از مسیرهای عمومی دریافت نشد. "
+            "این موضوع به‌تنهایی به معنی خصوصی یا حذف‌شدن ویدئو نیست؛ ممکن است یوتیوب "
+            "درخواست‌های سرور ربات را محدود کرده باشد."
+        )
+
+    metadata_only = len(description.strip()) < 30
+    if metadata_only:
+        # عنوان و کانال را نگه می‌داریم، اما به مدل صریحاً می‌گوییم جزئیات نسازد.
+        description = (
+            "توضیحات ویدئو از صفحه عمومی قابل دریافت نبود. "
+            "تنها داده‌های قابل اتکا همین عنوان و نام کانال هستند؛ "
+            "هیچ جزئیات دیگری درباره محتوای ویدئو در دسترس نیست."
+        )
+
+    return {
+        "title": title[:500], "description": description[:5000],
+        "link": canonical,
+        "published": published or datetime.now(timezone.utc).isoformat(),
+        "source": f"YouTube / {channel}",
+        "image_urls": [thumbnail] if thumbnail.startswith("https://") else [],
+        "video_url": "", "metadata_only": metadata_only,
+    }
 
 def parse_supported_post_url(post_url):
     """تشخیص لینک عمومی پست از X، Instagram، Telegram یا YouTube."""
