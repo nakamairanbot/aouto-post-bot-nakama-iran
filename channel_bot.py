@@ -698,7 +698,14 @@ NEWS_SOURCES = [
         "key": "onepiece",
         "name": "وان‌پیس",
         "account": "TheWillOfMarco",
-        "accounts": ["TheWillOfMarco", "pewpiece"],
+        "accounts": ["TheWillOfMarco", "pewpiece", "sandman_AP", "onepiecepanel", "onepiecedaiIys"],
+        "account_descriptions": {
+            "TheWillOfMarco": "اخبار و اتفاقات روز وان‌پیس",
+            "pewpiece": "خبرها، اطلاعات و حواشی دنیای وان‌پیس",
+            "sandman_AP": "ترجمه صحبت‌ها و مصاحبه‌های اودا و اطلاعات پشت‌پرده",
+            "onepiecepanel": "پنل‌های مانگا، تصاویر و لحظه‌های جذاب شخصیت‌ها",
+            "onepiecedaiIys": "پست‌های روزانه، مناسبت‌ها، تصاویر و محتوای سرگرم‌کننده",
+        },
         "heading": "🏴‍☠️ اخبار روز وان‌پیس",
         "hashtags": "#ناکاما_ایران #اخبار_وان_پیس #وان_پیس #OnePiece",
     },
@@ -2212,7 +2219,9 @@ def reject_pending_news(row_id, callback_query):
 
 def source_account_keyboard(source):
     accounts = source.get("accounts") or [source["account"]]
-    rows = [[{"text": f"@{account}", "callback_data": f"account:{source['key']}:{account}"}]
+    descriptions = source.get("account_descriptions", {})
+    rows = [[{"text": f"@{account} — {descriptions.get(account, 'منبع خبری')}",
+              "callback_data": f"account:{source['key']}:{account}"}]
             for account in accounts]
     rows.append([{"text": "🏠 صفحه اصلی", "callback_data": "home"}])
     return {"inline_keyboard": rows}
