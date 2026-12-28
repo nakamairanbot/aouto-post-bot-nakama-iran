@@ -1917,7 +1917,7 @@ def parse_supported_post_url(post_url):
     raise ValueError("لینک پشتیبانی نمی‌شود. از این بخش فقط لینک عمومی X، Instagram یا YouTube را بفرست؛ پیام تلگرام را با دکمه فوروارد دریافت می‌کنیم.")
 
 
-def process_direct_post(post_url, provider="auto", review_chat_id=None):
+def process_direct_post(post_url, provider="auto", review_chat_id=None, manual_summary=None):
     """یک پست مشخص از لینک ارسالی را دریافت و برای بازبینی آماده می‌کند."""
     info = parse_supported_post_url(post_url)
     source = {
@@ -1961,11 +1961,15 @@ def process_direct_post(post_url, provider="auto", review_chat_id=None):
         print(f"[NEWS] لینک مستقیم قبلاً پردازش شده است: {item['link']}", flush=True)
         return 0
     try:
-        translated = translate_user_submitted_item(source, item)
-        if translated is None:
-            db_set_pending_status(row_id, "rejected")
-            db_add_seen(source["key"], item)
-            return 0
+        if manual_summary is not None:
+            translated = {"title": clean_html(item.get("title") or info["name"])[:300],
+                          "summary": manual_summary.strip()[:3500]}
+        else:
+            translated = translate_user_submitted_item(source, item)
+            if translated is None:
+                db_set_pending_status(row_id, "rejected")
+                db_add_seen(source["key"], item)
+                return 0
         completion = db_complete_claim(row_id, translated["title"], translated["summary"])
         if completion == "duplicate":
             return 0
@@ -2222,7 +2226,7 @@ def build_forwarded_telegram_item(message, sender_id):
     }
 
 
-def process_forwarded_telegram(item, provider="auto", review_chat_id=None):
+def process_forwarded_telegram(item, provider="auto", review_chat_id=None, manual_summary=None):
     source = _source_for_key("direct_telegram_forward")
     review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
     if not review_chat:
@@ -2231,11 +2235,15 @@ def process_forwarded_telegram(item, provider="auto", review_chat_id=None):
     if row_id is None:
         return 0
     try:
-        translated = translate_user_submitted_item(source, item)
-        if translated is None:
-            db_set_pending_status(row_id, "rejected")
-            db_add_seen(source["key"], item)
-            return 0
+        if manual_summary is not None:
+            translated = {"title": clean_html(item.get("title") or "پیشنهاد ناکاماایران")[:300],
+                          "summary": manual_summary.strip()[:3500]}
+        else:
+            translated = translate_user_submitted_item(source, item)
+            if translated is None:
+                db_set_pending_status(row_id, "rejected")
+                db_add_seen(source["key"], item)
+                return 0
         completion = db_complete_claim(row_id, translated["title"], translated["summary"])
         if completion == "duplicate":
             print(f"[NEWS DEDUP] پیام فورواردشده #{row_id} تکراری بود و وارد بازبینی نشد.", flush=True)
@@ -2533,6 +2541,14 @@ def forwarded_ai_choice_keyboard():
     ]}
 
 
+def submitted_post_mode_keyboard(kind):
+    return {"inline_keyboard": [
+        [{"text": "🤖 ساخت پست با هوش مصنوعی", "callback_data": f"{kind}_mode:ai"}],
+        [{"text": "✍️ ساخت متن دستی", "callback_data": f"{kind}_mode:manual"}],
+        [{"text": "🏠 صفحه اصلی", "callback_data": "home"}],
+    ]}
+
+
 def home_keyboard():
     return {"inline_keyboard": [
         [{"text": "🏴‍☠️ اخبار وان‌پیس", "callback_data": "source:onepiece"}],
@@ -2634,6 +2650,8 @@ def handle_telegram_updates():
                         db_set_state(f"direct_link_value_{sender_id}", "")
                         db_set_state(f"forward_telegram_wait_{sender_id}", "")
                         db_set_state(f"forward_telegram_payload_{sender_id}", "")
+                        db_set_state(f"direct_manual_wait_{sender_id}", "")
+                        db_set_state(f"forward_manual_wait_{sender_id}", "")
                         tg("answerCallbackQuery", callback_query_id=callback_query["id"])
                         show_home(chat_id, msg)
                     elif data_value == "make_poll":
@@ -2694,8 +2712,26 @@ def handle_telegram_updates():
                         db_set_state(f"forward_telegram_payload_{sender_id}", "")
                         tg("answerCallbackQuery", callback_query_id=callback_query["id"])
                         tg("sendMessage", chat_id=chat_id,
-                           text="📨 حالا خودِ پیام تلگرام را با گزینه Forward برای ربات بفرست؛ نه لینک پیام.\n\nپیام می‌تواند عکس، ویدیو یا GIF (حتی آلبوم چندرسانه‌ای) همراه متن یا کپشن داشته باشد. رسانه‌های اصلی حفظ می‌شوند و متن برای ساخت پست آماده می‌شود.",
+                           text="📨 پیام تلگرام را با گزینه Forward برای ربات بفرست. بعد از دریافت، روش ساخت پست را انتخاب می‌کنی.",
                            reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
+                    elif data_value.startswith("forward_mode:"):
+                        mode = data_value.split(":", 1)[1]
+                        raw_item = db_get_state(f"forward_telegram_payload_{sender_id}", "")
+                        if not raw_item or mode not in ("ai", "manual"):
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="پیام فورواردشده پیدا نشد؛ دوباره ارسالش کن.", show_alert=True)
+                        elif mode == "manual":
+                            db_set_state(f"forward_manual_wait_{sender_id}", "1")
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"])
+                            tg("sendMessage", chat_id=chat_id, text="✍️ توضیح یا متن دلخواهت را برای این پست در یک پیام بفرست. همین متن به‌عنوان توضیحات پست استفاده می‌شود.")
+                        else:
+                            db_set_state(f"forward_telegram_payload_{sender_id}", "")
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="در حال ساخت پست با هوش مصنوعی...")
+                            try:
+                                count = process_forwarded_telegram(json.loads(raw_item), provider="auto", review_chat_id=chat_id)
+                                tg("sendMessage", chat_id=chat_id, text="📝 پست برای بازبینی آماده شد." if count else "ℹ️ این پیام قبلاً پردازش شده یا اطلاعات کافی نداشت.", reply_markup=home_keyboard())
+                            except Exception as ex:
+                                print(f"[FORWARDED TELEGRAM AUTO AI ERROR] {ex}", flush=True)
+                                tg("sendMessage", chat_id=chat_id, text=f"❌ ساخت پست ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
                     elif data_value.startswith("forward_ai:"):
                         provider = data_value.split(":", 1)[1]
                         raw_item = db_get_state(f"forward_telegram_payload_{sender_id}", "")
@@ -2714,10 +2750,29 @@ def handle_telegram_updates():
                                 tg("sendMessage", chat_id=chat_id, text=f"❌ پردازش پیام ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
                     elif data_value == "direct_link":
                         db_set_state(f"direct_link_wait_{sender_id}", "1")
+                        db_set_state(f"direct_link_value_{sender_id}", "")
                         tg("answerCallbackQuery", callback_query_id=callback_query["id"])
                         tg("sendMessage", chat_id=chat_id,
-                           text="🔗 لینک یک پست عمومی از X (Twitter)، Instagram یا YouTube را بفرست.\nبرای پیام‌های تلگرام از دکمه جداگانه «فوروارد پیام تلگرام» استفاده کن.",
+                           text="🔗 لینک پست عمومی از X، Instagram یا YouTube را بفرست. بعد از دریافت، روش ساخت را انتخاب می‌کنی.",
                            reply_markup={"inline_keyboard": [[{"text": "🏠 صفحه اصلی", "callback_data": "home"}]]})
+                    elif data_value.startswith("direct_mode:"):
+                        mode = data_value.split(":", 1)[1]
+                        saved_link = db_get_state(f"direct_link_value_{sender_id}", "")
+                        if not saved_link or mode not in ("ai", "manual"):
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="لینک ذخیره‌شده پیدا نشد؛ دوباره ارسالش کن.", show_alert=True)
+                        elif mode == "manual":
+                            db_set_state(f"direct_manual_wait_{sender_id}", "1")
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"])
+                            tg("sendMessage", chat_id=chat_id, text="✍️ توضیح یا متن دلخواهت را برای این پست در یک پیام بفرست. همین متن به‌عنوان توضیحات پست استفاده می‌شود.")
+                        else:
+                            db_set_state(f"direct_link_value_{sender_id}", "")
+                            tg("answerCallbackQuery", callback_query_id=callback_query["id"], text="در حال ساخت پست با هوش مصنوعی...")
+                            try:
+                                count = process_direct_post(saved_link, provider="auto", review_chat_id=chat_id)
+                                tg("sendMessage", chat_id=chat_id, text="📝 پست برای بازبینی آماده شد." if count else "ℹ️ این لینک قبلاً پردازش شده یا اطلاعات کافی نداشت.", reply_markup=home_keyboard())
+                            except Exception as ex:
+                                print(f"[DIRECT LINK AUTO AI ERROR] {ex}", flush=True)
+                                tg("sendMessage", chat_id=chat_id, text=f"❌ ساخت پست ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
                     elif data_value.startswith("direct_ai:"):
                         provider = data_value.split(":", 1)[1]
                         if provider not in ("gemini", "groq", "sambanova", "cloudflare"):
@@ -2818,11 +2873,67 @@ def handle_telegram_updates():
                     db_set_state(f"direct_link_value_{sender_id}", "")
                     db_set_state(f"forward_telegram_wait_{sender_id}", "")
                     db_set_state(f"forward_telegram_payload_{sender_id}", "")
+                    db_set_state(f"direct_manual_wait_{sender_id}", "")
+                    db_set_state(f"forward_manual_wait_{sender_id}", "")
                     show_home(chat_id)
                     continue
 
-                # هر پیام فورواردشده از تلگرام، بدون فعال‌کردن حالت یا زدن دکمه، خودکار پردازش می‌شود.
+                # متن دستیِ انتخاب‌شده فقط در مسیر دکمه‌ای مصرف می‌شود؛ مسیر خودکار مستقل می‌ماند.
+                direct_manual_wait = db_get_state(f"direct_manual_wait_{sender_id}", "")
+                forward_manual_wait = db_get_state(f"forward_manual_wait_{sender_id}", "")
+                if (direct_manual_wait or forward_manual_wait) and text_value and not text_value.startswith("/"):
+                    if len(text_value) < 2:
+                        tg("sendMessage", chat_id=chat_id, text="متن خیلی کوتاهه؛ توضیحات کامل‌تری بفرست.")
+                        continue
+                    if direct_manual_wait:
+                        saved_link = db_get_state(f"direct_link_value_{sender_id}", "")
+                        db_set_state(f"direct_manual_wait_{sender_id}", "")
+                        db_set_state(f"direct_link_value_{sender_id}", "")
+                        try:
+                            count = process_direct_post(saved_link, provider="manual", review_chat_id=chat_id, manual_summary=text_value)
+                            tg("sendMessage", chat_id=chat_id, text="📝 پست با متن دستی برای بازبینی آماده شد." if count else "ℹ️ این لینک قبلاً پردازش شده است.", reply_markup=home_keyboard())
+                        except Exception as ex:
+                            print(f"[DIRECT LINK MANUAL ERROR] {ex}", flush=True)
+                            tg("sendMessage", chat_id=chat_id, text=f"❌ ساخت پست با متن دستی ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
+                    else:
+                        raw_item = db_get_state(f"forward_telegram_payload_{sender_id}", "")
+                        db_set_state(f"forward_manual_wait_{sender_id}", "")
+                        db_set_state(f"forward_telegram_payload_{sender_id}", "")
+                        try:
+                            count = process_forwarded_telegram(json.loads(raw_item), provider="manual", review_chat_id=chat_id, manual_summary=text_value)
+                            tg("sendMessage", chat_id=chat_id, text="📝 پست فورواردی با متن دستی برای بازبینی آماده شد." if count else "ℹ️ این پیام قبلاً پردازش شده است.", reply_markup=home_keyboard())
+                        except Exception as ex:
+                            print(f"[FORWARDED TELEGRAM MANUAL ERROR] {ex}", flush=True)
+                            tg("sendMessage", chat_id=chat_id, text=f"❌ ساخت پست با متن دستی ناموفق بود: {str(ex)[:250]}", reply_markup=home_keyboard())
+                    continue
+
+                # در حالت انتخاب‌شده از پنل، ابتدا ورودی را ذخیره و روش ساخت را بپرس.
+                forward_wait = db_get_state(f"forward_telegram_wait_{sender_id}", "")
+                direct_wait = db_get_state(f"direct_link_wait_{sender_id}", "")
                 forward_origin = message.get("forward_origin") or {}
+                is_forwarded = bool(forward_origin or message.get("forward_date") or message.get("forward_from") or message.get("forward_from_chat") or message.get("forward_sender_name"))
+                if forward_wait and is_forwarded:
+                    try:
+                        item_for_choice = build_forwarded_telegram_item(message, sender_id)
+                        db_set_state(f"forward_telegram_payload_{sender_id}", json.dumps(item_for_choice, ensure_ascii=False))
+                        db_set_state(f"forward_telegram_wait_{sender_id}", "")
+                        tg("sendMessage", chat_id=chat_id, text="پیام دریافت شد. چطور می‌خوای پستش کنیم؟", reply_markup=submitted_post_mode_keyboard("forward"))
+                    except Exception as ex:
+                        tg("sendMessage", chat_id=chat_id, text=f"❌ دریافت پیام ناموفق بود: {str(ex)[:200]}", reply_markup=home_keyboard())
+                    continue
+                if direct_wait and text_value:
+                    url_match_for_choice = re.search(r"https?://[^\s<>]+", text_value, re.I)
+                    submitted_for_choice = url_match_for_choice.group(0).rstrip(".,!?؛،)]}>") if url_match_for_choice else ""
+                    try:
+                        parse_supported_post_url(submitted_for_choice)
+                        db_set_state(f"direct_link_value_{sender_id}", submitted_for_choice)
+                        db_set_state(f"direct_link_wait_{sender_id}", "")
+                        tg("sendMessage", chat_id=chat_id, text="لینک دریافت شد. چطور می‌خوای پستش کنیم؟", reply_markup=submitted_post_mode_keyboard("direct"))
+                    except Exception:
+                        tg("sendMessage", chat_id=chat_id, text="این لینک پشتیبانی نمی‌شه؛ لینک عمومی X، Instagram یا YouTube رو بفرست.")
+                    continue
+
+                # هر پیام فورواردشده خارج از حالت دکمه‌ای، مثل قبل خودکار پردازش می‌شود.
                 is_forwarded = bool(
                     forward_origin or message.get("forward_date") or
                     message.get("forward_from") or message.get("forward_from_chat") or
