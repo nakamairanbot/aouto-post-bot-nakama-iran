@@ -11,6 +11,7 @@ import threading
 import time
 import tempfile
 import xml.etree.ElementTree as ET
+from urllib.parse import urlparse, parse_qs, unquote
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -1909,9 +1910,57 @@ def fetch_youtube_video_metadata(video_id):
         "video_url": "", "metadata_only": metadata_only,
     }
 
+def unwrap_telegram_share_url(post_url):
+    """لینک واسط Share تلگرام را به URL اصلی داخل پارامتر url تبدیل می‌کند."""
+    value = str(post_url or "").strip().strip("<>\"'")
+    try:
+        parsed = urlparse(value)
+        host = (parsed.netloc or "").lower().removeprefix("www.")
+        if host in ("t.me", "telegram.me") and parsed.path.rstrip("/").lower() in ("/share/url", "/share"):
+            params = parse_qs(parsed.query)
+            candidates = params.get("url", [])
+            if candidates:
+                target = unquote(candidates[0]).strip()
+                if target.startswith(("https://", "http://")):
+                    return target
+            # برخی کلاینت‌ها لینک را داخل پارامتر text قرار می‌دهند.
+            for text_value in params.get("text", []):
+                match = re.search(r"https?://[^\s<>]+", unquote(text_value), re.I)
+                if match:
+                    return match.group(0).rstrip(".,!?؛،)]}>")
+    except Exception:
+        pass
+    return value
+
+
+def fetch_telegram_post_metadata(post_url, info):
+    """متن و پیش‌نمایش یک پیام عمومی تلگرام را از صفحه وب آن می‌خواند."""
+    username = info.get("account", "")
+    message_id = info.get("post_id", "")
+    if not username or not message_id:
+        raise RuntimeError("لینک پیام تلگرام معتبر نیست.")
+    page_url = f"https://t.me/s/{username}/{message_id}"
+    response = requests.get(page_url, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+    }, timeout=(8, 20), allow_redirects=True)
+    response.raise_for_status()
+    metadata = _extract_page_metadata(response.text)
+    title = html.unescape(metadata.get("og:title") or metadata.get("twitter:title") or f"پیام تلگرام از @{username}")
+    description = html.unescape(metadata.get("og:description") or metadata.get("twitter:description") or metadata.get("description") or "").strip()
+    image = metadata.get("og:image") or metadata.get("twitter:image") or ""
+    if not description and not image:
+        raise RuntimeError("متن پیام از لینک تلگرام قابل دریافت نبود. اگر کانال خصوصی است یا پیام محدودیت نمایش دارد، خود پیام را فوروارد کن.")
+    return {
+        "title": title[:500], "description": description[:5000], "link": info["canonical"],
+        "published": datetime.now(timezone.utc).isoformat(), "source": f"Telegram / @{username}",
+        "image_urls": [image] if image.startswith("https://") else [], "video_url": "",
+    }
+
+
 def parse_supported_post_url(post_url):
-    """تشخیص لینک عمومی پست از X، Instagram، Telegram یا YouTube."""
-    value = post_url.strip().rstrip("/ ")
+    """تشخیص لینک عمومی پست از X، Instagram، Telegram یا YouTube؛ شامل لینک Share تلگرام."""
+    value = unwrap_telegram_share_url(post_url).strip().rstrip("/ ")
     m = re.search(r"https?://(?:www\.)?(?:x\.com|twitter\.com)/([A-Za-z0-9_]+)/status/(\d+)", value, re.I)
     if m:
         account, post_id = m.group(1), m.group(2)
@@ -1919,6 +1968,18 @@ def parse_supported_post_url(post_url):
                 "canonical": f"https://x.com/{account}/status/{post_id}",
                 "feed_path": f"/twitter/tweet/{account}/status/{post_id}",
                 "name": f"پست X از @{account}"}
+    # لینک عمومی پیام تلگرام: t.me/channel/123 یا telegram.me/channel/123
+    m = re.search(r"https?://(?:www\.)?(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,})/(\d+)(?:[/?#]|$)", value, re.I)
+    if m and m.group(1).lower() not in ("share", "s", "c", "addstickers", "joinchat"):
+        account, post_id = m.group(1), m.group(2)
+        return {"platform": "telegram", "account": account, "post_id": post_id,
+                "canonical": f"https://t.me/{account}/{post_id}", "feed_path": "",
+                "name": f"پیام تلگرام از @{account}"}
+    # لینک‌های خصوصی t.me/c/... قابل دریافت عمومی از صفحه وب نیستند.
+    m = re.search(r"https?://(?:www\.)?(?:t\.me|telegram\.me)/c/(\d+)/(\d+)", value, re.I)
+    if m:
+        raise ValueError("این لینک مربوط به پیام کانال خصوصی تلگرام است؛ برای ساخت پست، خود پیام را فوروارد کن.")
+
     m = re.search(r"https?://(?:www\.)?instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)", value, re.I)
     if m:
         shortcode = m.group(1)
@@ -1940,7 +2001,7 @@ def parse_supported_post_url(post_url):
             return {"platform": "youtube", "account": "YouTube", "post_id": video_id,
                     "canonical": f"https://www.youtube.com/watch?v={video_id}",
                     "feed_path": "", "name": "ویدئوی منتخب YouTube"}
-    raise ValueError("لینک پشتیبانی نمی‌شود. از این بخش فقط لینک عمومی X، Instagram یا YouTube را بفرست؛ پیام تلگرام را با دکمه فوروارد دریافت می‌کنیم.")
+    raise ValueError("لینک پشتیبانی نمی‌شود. لینک عمومی X، Instagram، YouTube یا پیام عمومی تلگرام را بفرست؛ لینک Share تلگرام هم پذیرفته می‌شود.")
 
 
 def process_direct_post(post_url, provider="auto", review_chat_id=None, manual_summary=None):
@@ -1953,6 +2014,8 @@ def process_direct_post(post_url, provider="auto", review_chat_id=None, manual_s
     }
     if info["platform"] == "instagram":
         item = fetch_instagram_post_metadata(info["canonical"])
+    elif info["platform"] == "telegram":
+        item = fetch_telegram_post_metadata(info["canonical"], info)
     elif info["platform"] == "youtube":
         item = fetch_youtube_video_metadata(info["post_id"])
     else:
@@ -2947,6 +3010,21 @@ def handle_telegram_updates():
                     except Exception as ex:
                         tg("sendMessage", chat_id=chat_id, text=f"❌ دریافت پیام ناموفق بود: {str(ex)[:200]}", reply_markup=home_keyboard())
                     continue
+                # دکمه «فوروارد پیام تلگرام» لینک Share تلگرام یا permalink را هم می‌پذیرد.
+                # برای این ورودی‌ها از همان دو حالت هوش مصنوعی/متن دستیِ لینک منتخب استفاده می‌کنیم.
+                if forward_wait and text_value:
+                    shared_url_match = re.search(r"https?://[^\s<>]+", text_value, re.I)
+                    shared_url = shared_url_match.group(0).rstrip(".,!?؛،)]}>") if shared_url_match else ""
+                    if shared_url:
+                        try:
+                            parse_supported_post_url(shared_url)
+                            db_set_state(f"direct_link_value_{sender_id}", shared_url)
+                            db_set_state(f"direct_link_wait_{sender_id}", "")
+                            db_set_state(f"forward_telegram_wait_{sender_id}", "")
+                            tg("sendMessage", chat_id=chat_id, text="🔗 لینک تلگرام دریافت شد. چطور می‌خوای پستش کنیم؟", reply_markup=submitted_post_mode_keyboard("direct"))
+                        except Exception:
+                            tg("sendMessage", chat_id=chat_id, text="این لینک پشتیبانی نمی‌شه؛ لینک Share تلگرام یا لینک مستقیم یک پیام عمومی تلگرام رو بفرست.")
+                        continue
                 if direct_wait and text_value:
                     url_match_for_choice = re.search(r"https?://[^\s<>]+", text_value, re.I)
                     submitted_for_choice = url_match_for_choice.group(0).rstrip(".,!?؛،)]}>") if url_match_for_choice else ""
@@ -2956,7 +3034,7 @@ def handle_telegram_updates():
                         db_set_state(f"direct_link_wait_{sender_id}", "")
                         tg("sendMessage", chat_id=chat_id, text="لینک دریافت شد. چطور می‌خوای پستش کنیم؟", reply_markup=submitted_post_mode_keyboard("direct"))
                     except Exception:
-                        tg("sendMessage", chat_id=chat_id, text="این لینک پشتیبانی نمی‌شه؛ لینک عمومی X، Instagram یا YouTube رو بفرست.")
+                        tg("sendMessage", chat_id=chat_id, text="این لینک پشتیبانی نمی‌شه؛ لینک عمومی X، Instagram، YouTube یا پیام عمومی تلگرام رو بفرست. لینک Share تلگرام هم قبوله.")
                     continue
 
                 # هر پیام فورواردشده خارج از حالت دکمه‌ای، مثل قبل خودکار پردازش می‌شود.
