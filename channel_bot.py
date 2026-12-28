@@ -11,7 +11,6 @@ import threading
 import time
 import tempfile
 import xml.etree.ElementTree as ET
-from urllib.parse import urlparse, parse_qs, unquote
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -137,29 +136,25 @@ def format_news_caption(heading, title, body, hashtags=""):
     raw_paragraphs = [part.strip() for part in re.split(r"\n\s*\n", (body or "").strip()) if part.strip()]
 
     def compose(paragraphs):
-        body_text = "\n┄┄┄┄┄┄┄┄\n".join(e(rtl_safe_text(part)) for part in paragraphs)
+        if title:
+            body_text = "\n┄┄┄┄┄┄┄┄\n".join(e(rtl_safe_text(part)) for part in paragraphs)
+            title_block = f"✦ <b>{safe_title}</b>\n\n"
+        else:
+            # متن دستی عیناً با شکست‌خط‌های خودش حفظ می‌شود؛ عنوانی از منبع ساخته نمی‌شود.
+            body_text = e(rtl_safe_text((body or "").strip()))
+            title_block = ""
         return (
             f"╭━━━━━━━━━━━━━━━━━━╮\n"
             f"   {safe_heading}\n"
             f"╰━━━━━━━━━━━━━━━━━━╯\n\n"
-            f"✦ <b>{safe_title}</b>\n\n"
+            f"{title_block}"
             f"{body_text}\n\n"
             f"{channel_footer}"
         )
 
-    caption = compose(raw_paragraphs)
-    # کپشن رسانه‌ای تلگرام حداکثر ۱۰۲۴ نویسه است؛ لینک و هشتگ‌ها حفظ می‌شوند.
-    while len(caption) > 1000 and raw_paragraphs:
-        last = raw_paragraphs[-1]
-        excess = len(caption) - 1000 + 1
-        keep = max(0, len(last) - excess)
-        if keep > 0:
-            shortened = last[:keep].rsplit(" ", 1)[0].rstrip()
-            raw_paragraphs[-1] = (shortened or last[:keep].rstrip()) + "…"
-        else:
-            raw_paragraphs.pop()
-        caption = compose(raw_paragraphs)
-    return caption
+    # متن کامل را اینجا کوتاه نمی‌کنیم؛ محدودیت ۱۰۲۴ فقط هنگام ارسال کپشن رسانه اعمال می‌شود.
+    # برای حالت دستی، اگر متن از سقف کپشن بیشتر باشد، رسانه با سربرگ/فوتر و متن کامل در پیام بعدی می‌آید.
+    return compose(raw_paragraphs)
 
 
 def trim_telegram_text(value, limit):
@@ -1724,9 +1719,10 @@ def review_message_text(source, item, title, body):
     source_link_line = ("🔗 لینک عمومی پیام در دسترس نیست؛ رسانه از پیام فورواردشده دریافت شده است"
                         if item["link"].startswith("forwarded://")
                         else f"🔗 <a href=\"{link}\">مشاهده پست اصلی</a>")
+    title_block = f"✨ <b>{e(rtl_safe_text(title))}</b>\n\n" if title else ""
     return (
         f"📝 <b>بازبینی خبر | {e(source['name'])}</b>\n━━━━━━━━━━━━━━\n\n"
-        f"✨ <b>{e(rtl_safe_text(title))}</b>\n\n{e(rtl_safe_text(body))}\n\n━━━━━━━━━━━━━━\n"
+        f"{title_block}{e(rtl_safe_text(body))}\n\n━━━━━━━━━━━━━━\n"
         f"🕒 زمان پست اصلی: {e(date_text)}\n"
         f"{source_link_line}\n\n"
         "✏️ برای اصلاح، دکمه «اصلاح متن» را بزنید و متن کامل جایگزین را ارسال کنید.\n"
@@ -1910,57 +1906,9 @@ def fetch_youtube_video_metadata(video_id):
         "video_url": "", "metadata_only": metadata_only,
     }
 
-def unwrap_telegram_share_url(post_url):
-    """لینک واسط Share تلگرام را به URL اصلی داخل پارامتر url تبدیل می‌کند."""
-    value = str(post_url or "").strip().strip("<>\"'")
-    try:
-        parsed = urlparse(value)
-        host = (parsed.netloc or "").lower().removeprefix("www.")
-        if host in ("t.me", "telegram.me") and parsed.path.rstrip("/").lower() in ("/share/url", "/share"):
-            params = parse_qs(parsed.query)
-            candidates = params.get("url", [])
-            if candidates:
-                target = unquote(candidates[0]).strip()
-                if target.startswith(("https://", "http://")):
-                    return target
-            # برخی کلاینت‌ها لینک را داخل پارامتر text قرار می‌دهند.
-            for text_value in params.get("text", []):
-                match = re.search(r"https?://[^\s<>]+", unquote(text_value), re.I)
-                if match:
-                    return match.group(0).rstrip(".,!?؛،)]}>")
-    except Exception:
-        pass
-    return value
-
-
-def fetch_telegram_post_metadata(post_url, info):
-    """متن و پیش‌نمایش یک پیام عمومی تلگرام را از صفحه وب آن می‌خواند."""
-    username = info.get("account", "")
-    message_id = info.get("post_id", "")
-    if not username or not message_id:
-        raise RuntimeError("لینک پیام تلگرام معتبر نیست.")
-    page_url = f"https://t.me/s/{username}/{message_id}"
-    response = requests.get(page_url, headers={
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-        "Accept-Language": "en-US,en;q=0.9",
-    }, timeout=(8, 20), allow_redirects=True)
-    response.raise_for_status()
-    metadata = _extract_page_metadata(response.text)
-    title = html.unescape(metadata.get("og:title") or metadata.get("twitter:title") or f"پیام تلگرام از @{username}")
-    description = html.unescape(metadata.get("og:description") or metadata.get("twitter:description") or metadata.get("description") or "").strip()
-    image = metadata.get("og:image") or metadata.get("twitter:image") or ""
-    if not description and not image:
-        raise RuntimeError("متن پیام از لینک تلگرام قابل دریافت نبود. اگر کانال خصوصی است یا پیام محدودیت نمایش دارد، خود پیام را فوروارد کن.")
-    return {
-        "title": title[:500], "description": description[:5000], "link": info["canonical"],
-        "published": datetime.now(timezone.utc).isoformat(), "source": f"Telegram / @{username}",
-        "image_urls": [image] if image.startswith("https://") else [], "video_url": "",
-    }
-
-
 def parse_supported_post_url(post_url):
-    """تشخیص لینک عمومی پست از X، Instagram، Telegram یا YouTube؛ شامل لینک Share تلگرام."""
-    value = unwrap_telegram_share_url(post_url).strip().rstrip("/ ")
+    """تشخیص لینک عمومی پست از X، Instagram، Telegram یا YouTube."""
+    value = post_url.strip().rstrip("/ ")
     m = re.search(r"https?://(?:www\.)?(?:x\.com|twitter\.com)/([A-Za-z0-9_]+)/status/(\d+)", value, re.I)
     if m:
         account, post_id = m.group(1), m.group(2)
@@ -1968,18 +1916,6 @@ def parse_supported_post_url(post_url):
                 "canonical": f"https://x.com/{account}/status/{post_id}",
                 "feed_path": f"/twitter/tweet/{account}/status/{post_id}",
                 "name": f"پست X از @{account}"}
-    # لینک عمومی پیام تلگرام: t.me/channel/123 یا telegram.me/channel/123
-    m = re.search(r"https?://(?:www\.)?(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,})/(\d+)(?:[/?#]|$)", value, re.I)
-    if m and m.group(1).lower() not in ("share", "s", "c", "addstickers", "joinchat"):
-        account, post_id = m.group(1), m.group(2)
-        return {"platform": "telegram", "account": account, "post_id": post_id,
-                "canonical": f"https://t.me/{account}/{post_id}", "feed_path": "",
-                "name": f"پیام تلگرام از @{account}"}
-    # لینک‌های خصوصی t.me/c/... قابل دریافت عمومی از صفحه وب نیستند.
-    m = re.search(r"https?://(?:www\.)?(?:t\.me|telegram\.me)/c/(\d+)/(\d+)", value, re.I)
-    if m:
-        raise ValueError("این لینک مربوط به پیام کانال خصوصی تلگرام است؛ برای ساخت پست، خود پیام را فوروارد کن.")
-
     m = re.search(r"https?://(?:www\.)?instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)", value, re.I)
     if m:
         shortcode = m.group(1)
@@ -2001,7 +1937,7 @@ def parse_supported_post_url(post_url):
             return {"platform": "youtube", "account": "YouTube", "post_id": video_id,
                     "canonical": f"https://www.youtube.com/watch?v={video_id}",
                     "feed_path": "", "name": "ویدئوی منتخب YouTube"}
-    raise ValueError("لینک پشتیبانی نمی‌شود. لینک عمومی X، Instagram، YouTube یا پیام عمومی تلگرام را بفرست؛ لینک Share تلگرام هم پذیرفته می‌شود.")
+    raise ValueError("لینک پشتیبانی نمی‌شود. از این بخش فقط لینک عمومی X، Instagram یا YouTube را بفرست؛ پیام تلگرام را با دکمه فوروارد دریافت می‌کنیم.")
 
 
 def process_direct_post(post_url, provider="auto", review_chat_id=None, manual_summary=None):
@@ -2014,8 +1950,6 @@ def process_direct_post(post_url, provider="auto", review_chat_id=None, manual_s
     }
     if info["platform"] == "instagram":
         item = fetch_instagram_post_metadata(info["canonical"])
-    elif info["platform"] == "telegram":
-        item = fetch_telegram_post_metadata(info["canonical"], info)
     elif info["platform"] == "youtube":
         item = fetch_youtube_video_metadata(info["post_id"])
     else:
@@ -2051,8 +1985,7 @@ def process_direct_post(post_url, provider="auto", review_chat_id=None, manual_s
         return 0
     try:
         if manual_summary is not None:
-            translated = {"title": clean_html(item.get("title") or info["name"])[:300],
-                          "summary": manual_summary.strip()[:3500]}
+            translated = {"title": "", "summary": manual_summary.replace("\r\n", "\n").replace("\r", "\n").strip()}
         else:
             translated = translate_user_submitted_item(source, item)
             if translated is None:
@@ -2325,8 +2258,7 @@ def process_forwarded_telegram(item, provider="auto", review_chat_id=None, manua
         return 0
     try:
         if manual_summary is not None:
-            translated = {"title": clean_html(item.get("title") or "پیشنهاد ناکاماایران")[:300],
-                          "summary": manual_summary.strip()[:3500]}
+            translated = {"title": "", "summary": manual_summary.replace("\r\n", "\n").replace("\r", "\n").strip()}
         else:
             translated = translate_user_submitted_item(source, item)
             if translated is None:
@@ -2377,6 +2309,43 @@ def _source_for_key(source_key):
     return source
 
 
+def send_manual_post_with_long_caption(source, body, image_urls, video_url="", is_forwarded=False):
+    """برای حفظ متن دستیِ بلند: رسانه را با سربرگ/فوتر می‌فرستد و متن کامل را جداگانه."""
+    header_caption = format_news_caption(source["heading"], "", "", source.get("hashtags", ""))
+    if is_forwarded and image_urls and isinstance(image_urls[0], dict):
+        media_result = send_forwarded_telegram_media(image_urls, header_caption, header_caption)
+    elif video_url:
+        media_result = send_video_by_upload(video_url, header_caption)
+    elif image_urls:
+        urls = [x for x in image_urls if isinstance(x, str) and x.startswith("https://")]
+        if len(urls) == 1:
+            media_result = send_photo(urls[0], header_caption, parse_mode="HTML")
+        elif len(urls) > 1:
+            media = []
+            for index, image_url in enumerate(urls[:10]):
+                entry = {"type": "photo", "media": image_url}
+                if index == 0:
+                    entry["caption"] = trim_telegram_text(header_caption, 1024)
+                    entry["parse_mode"] = "HTML"
+                media.append(entry)
+            media_result = tg("sendMediaGroup", chat_id=CHANNEL, media=media)
+        else:
+            media_result = None
+    else:
+        media_result = None
+
+    if media_result and media_result.get("ok"):
+        body_result = send_text(e(rtl_safe_text((body or "").strip())), parse_mode="HTML")
+        if body_result and body_result.get("ok"):
+            return body_result
+        print("[هشدار] رسانه پست دستی ارسال شد اما ارسال متن کامل ناموفق بود.", flush=True)
+        return None
+
+    print("[هشدار] رسانه پست دستی ارسال نشد؛ متن کامل به‌صورت پیام متنی جایگزین می‌شود.", flush=True)
+    full_text = format_news_caption(source["heading"], "", body, source.get("hashtags", ""))
+    return send_text(full_text, parse_mode="HTML")
+
+
 def publish_pending_news(row_id, callback_query=None, corrected_body=None):
     sender_id = str((callback_query or {}).get("from", {}).get("id", ""))
     callback_id = (callback_query or {}).get("id")
@@ -2409,7 +2378,16 @@ def publish_pending_news(row_id, callback_query=None, corrected_body=None):
     # قالب قدیمی به‌همراه لینک کانال و هشتگ‌های مرتبط با دسته.
     # سقف پیام متنی ۴۰۹۶ و سقف کپشن رسانه ۱۰۲۴ نویسه است.
     caption = format_news_caption(source["heading"], title, body, source.get("hashtags", ""))
-    if source_key == "direct_telegram_forward" and image_urls and isinstance(image_urls[0], dict):
+    is_manual_post = not bool(title)
+    if is_manual_post and (len(caption) > 1024) and (image_urls or video_url):
+        result = send_manual_post_with_long_caption(
+            source, body, image_urls or [], video_url or "",
+            is_forwarded=(source_key == "direct_telegram_forward"),
+        )
+    elif is_manual_post and len(caption) > 4096:
+        header_result = send_text(format_news_caption(source["heading"], "", "", source.get("hashtags", "")), parse_mode="HTML")
+        result = send_text(e(rtl_safe_text((body or "").strip())), parse_mode="HTML") if header_result and header_result.get("ok") else header_result
+    elif source_key == "direct_telegram_forward" and image_urls and isinstance(image_urls[0], dict):
         result = send_forwarded_telegram_media(image_urls, caption, caption)
     else:
         result = send_news_with_images(
@@ -3010,21 +2988,6 @@ def handle_telegram_updates():
                     except Exception as ex:
                         tg("sendMessage", chat_id=chat_id, text=f"❌ دریافت پیام ناموفق بود: {str(ex)[:200]}", reply_markup=home_keyboard())
                     continue
-                # دکمه «فوروارد پیام تلگرام» لینک Share تلگرام یا permalink را هم می‌پذیرد.
-                # برای این ورودی‌ها از همان دو حالت هوش مصنوعی/متن دستیِ لینک منتخب استفاده می‌کنیم.
-                if forward_wait and text_value:
-                    shared_url_match = re.search(r"https?://[^\s<>]+", text_value, re.I)
-                    shared_url = shared_url_match.group(0).rstrip(".,!?؛،)]}>") if shared_url_match else ""
-                    if shared_url:
-                        try:
-                            parse_supported_post_url(shared_url)
-                            db_set_state(f"direct_link_value_{sender_id}", shared_url)
-                            db_set_state(f"direct_link_wait_{sender_id}", "")
-                            db_set_state(f"forward_telegram_wait_{sender_id}", "")
-                            tg("sendMessage", chat_id=chat_id, text="🔗 لینک تلگرام دریافت شد. چطور می‌خوای پستش کنیم؟", reply_markup=submitted_post_mode_keyboard("direct"))
-                        except Exception:
-                            tg("sendMessage", chat_id=chat_id, text="این لینک پشتیبانی نمی‌شه؛ لینک Share تلگرام یا لینک مستقیم یک پیام عمومی تلگرام رو بفرست.")
-                        continue
                 if direct_wait and text_value:
                     url_match_for_choice = re.search(r"https?://[^\s<>]+", text_value, re.I)
                     submitted_for_choice = url_match_for_choice.group(0).rstrip(".,!?؛،)]}>") if url_match_for_choice else ""
@@ -3034,7 +2997,7 @@ def handle_telegram_updates():
                         db_set_state(f"direct_link_wait_{sender_id}", "")
                         tg("sendMessage", chat_id=chat_id, text="لینک دریافت شد. چطور می‌خوای پستش کنیم؟", reply_markup=submitted_post_mode_keyboard("direct"))
                     except Exception:
-                        tg("sendMessage", chat_id=chat_id, text="این لینک پشتیبانی نمی‌شه؛ لینک عمومی X، Instagram، YouTube یا پیام عمومی تلگرام رو بفرست. لینک Share تلگرام هم قبوله.")
+                        tg("sendMessage", chat_id=chat_id, text="این لینک پشتیبانی نمی‌شه؛ لینک عمومی X، Instagram یا YouTube رو بفرست.")
                     continue
 
                 # هر پیام فورواردشده خارج از حالت دکمه‌ای، مثل قبل خودکار پردازش می‌شود.
