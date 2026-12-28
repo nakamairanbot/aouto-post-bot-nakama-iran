@@ -911,13 +911,38 @@ def db_save_pending(source, item, title, body, review_chat_id, review_message_id
     return row[0] if row else None
 
 
-def db_claim_news(source, item, review_chat_id):
-    """خبر را پیش از فراخوانی AI به‌صورت اتمیک رزرو می‌کند تا موتور دیگری همان لینک را برندارد."""
+def db_claim_news(source, item, review_chat_id, manual_rebuild=False):
+    """رزرو اتمیک خبر؛ در حالت متن دستی اجازه بازسازی رکورد نیمه‌کاره/درانتظار همان ورودی را می‌دهد."""
     post_url = item["link"].strip()
     with db_connect() as conn:
         with conn.cursor() as cur:
-            # قفل سراسری بر اساس URL؛ مستقل از دسته و موتور هوش مصنوعی.
             cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (post_url,))
+
+            # اگر کاربر صریحاً «متن دستی» را انتخاب کرده، رکورد قبلیِ همین ورودی
+            # که هنوز منتشر نشده قابل استفاده مجدد است؛ در غیر این صورت duplicate است.
+            if manual_rebuild:
+                cur.execute("""
+                    SELECT id FROM news_pending
+                    WHERE post_url=%s AND source_key=%s
+                      AND status IN ('processing','pending','failed','review_error')
+                    ORDER BY id DESC LIMIT 1 FOR UPDATE
+                """, (post_url, source["key"]))
+                existing = cur.fetchone()
+                if existing:
+                    cur.execute("""
+                        UPDATE news_pending
+                        SET title=%s, body=%s, image_urls=%s::jsonb, video_url=%s,
+                            review_chat_id=%s, review_message_id=0,
+                            publish_at=%s, status='processing'
+                        WHERE id=%s
+                        RETURNING id
+                    """, ("در حال پردازش", "در حال آماده‌سازی متن دستی...",
+                          json.dumps(item.get("image_urls", [])), item.get("video_url", ""),
+                          str(review_chat_id), datetime.now(timezone.utc), existing[0]))
+                    row = cur.fetchone()
+                    conn.commit()
+                    return row[0] if row else None
+
             cur.execute("""
                 SELECT 1 FROM news_seen WHERE post_url=%s
                 UNION ALL
@@ -926,6 +951,7 @@ def db_claim_news(source, item, review_chat_id):
                 LIMIT 1
             """, (post_url, post_url))
             if cur.fetchone():
+                conn.commit()
                 return None
             cur.execute("""
                 INSERT INTO news_pending
@@ -1956,7 +1982,7 @@ def process_direct_post(post_url, provider="auto", review_chat_id=None, manual_s
     review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
     if not review_chat:
         raise RuntimeError("برای بازبینی خبر مستقیم، REVIEW_CHAT_ID یا ADMIN_USER_IDS تنظیم نشده است.")
-    row_id = db_claim_news(source, item, review_chat)
+    row_id = db_claim_news(source, item, review_chat, manual_rebuild=(manual_summary is not None))
     if row_id is None:
         print(f"[NEWS] لینک مستقیم قبلاً پردازش شده است: {item['link']}", flush=True)
         return 0
@@ -2231,7 +2257,7 @@ def process_forwarded_telegram(item, provider="auto", review_chat_id=None, manua
     review_chat = str(review_chat_id or REVIEW_CHAT_ID or next(iter(ADMIN_USER_IDS), ""))
     if not review_chat:
         raise RuntimeError("برای دریافت پست بازبینی، REVIEW_CHAT_ID یا ADMIN_USER_IDS تنظیم نشده است.")
-    row_id = db_claim_news(source, item, review_chat)
+    row_id = db_claim_news(source, item, review_chat, manual_rebuild=(manual_summary is not None))
     if row_id is None:
         return 0
     try:
