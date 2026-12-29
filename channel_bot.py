@@ -2030,9 +2030,17 @@ def get_today_unseen_items(source):
             f"هیچ‌یک از مسیرهای دریافت برای @{source['account']} پاسخ معتبر ندادند؛ "
             "مشکل از RSS یا دسترسی به منبع خبری است."
         )
-    today_tehran = datetime.now(ZoneInfo(TIMEZONE)).date()
+
+    now_tehran = datetime.now(ZoneInfo(TIMEZONE))
+    today_tehran = now_tehran.date()
+    # فقط سه حساب محتوای آرشیوی/سرگرمی وان‌پیس، بازه هفت‌روزه دارند.
+    # دو حساب اول وان‌پیس و تمام دسته‌های دیگر همچنان محدود به امروز هستند.
+    seven_day_accounts = {"sandman_AP", "onepiecepanel", "onepiecedaiIys"}
+    use_seven_day_window = source.get("account") in seven_day_accounts
+    cutoff = now_tehran - timedelta(days=7) if use_seven_day_window else None
     eligible = []
-    stats = {"today": 0, "already_recorded": 0, "missing_date": 0, "other_date": 0}
+    stats = {"in_window": 0, "already_recorded": 0, "missing_date": 0, "outside_window": 0}
+
     for item in items:
         published = parse_feed_date(item.get("published"))
         if not published:
@@ -2046,6 +2054,7 @@ def get_today_unseen_items(source):
                     flush=True,
                 )
             continue
+
         published_utc = published.astimezone(timezone.utc)
         published_local = published.astimezone(ZoneInfo(TIMEZONE))
         if source.get("account") == "TheWillOfMarco":
@@ -2057,15 +2066,23 @@ def get_today_unseen_items(source):
                 f"تهران={published_local.isoformat()}",
                 flush=True,
             )
-        if published_local.date() != today_tehran:
-            stats["other_date"] += 1
+
+        if use_seven_day_window:
+            in_window = cutoff <= published_local <= now_tehran
+        else:
+            in_window = published_local.date() == today_tehran
+        if not in_window:
+            stats["outside_window"] += 1
             continue
-        stats["today"] += 1
+
+        stats["in_window"] += 1
         if db_is_seen_or_pending(source["key"], item["link"]):
             stats["already_recorded"] += 1
         else:
             eligible.append(item)
-    return eligible, len(items), today_tehran, stats
+
+    window_label = "هفت روز گذشته" if use_seven_day_window else "امروز"
+    return eligible, len(items), window_label, stats
 
 
 def channels_status_text():
@@ -2084,16 +2101,16 @@ def channels_status_text():
 def process_source(source, provider="gemini", review_chat_id=None):
     """یک خبر را رزرو می‌کند، با موتور انتخابی آماده بازبینی می‌سازد و از پردازش موازی تکراری جلوگیری می‌کند."""
     print(f"[NEWS] بررسی دستی @{source['account']} با {provider}", flush=True)
-    candidates, total, today_tehran, filter_stats = get_today_unseen_items(source)
+    candidates, total, window_label, filter_stats = get_today_unseen_items(source)
     print(
-        f"[NEWS] تاریخ مبنا: {today_tehran.isoformat()} ({TIMEZONE})؛ "
+        f"[NEWS] بازه بررسی: {window_label}؛ "
         f"{len(candidates)} پست جدیدِ بدون سابقه (از {total} پست فید). سقف این اجرا: 1.",
         flush=True,
     )
     print(
         "[NEWS FILTER] "
-        f"امروز={filter_stats['today']} | قبلاً ثبت‌شده/ردشده/درانتظار={filter_stats['already_recorded']} | "
-        f"بدون تاریخ={filter_stats['missing_date']} | تاریخ دیگر={filter_stats['other_date']}",
+        f"داخل بازه={filter_stats['in_window']} | قبلاً ثبت‌شده/ردشده/درانتظار={filter_stats['already_recorded']} | "
+        f"بدون تاریخ={filter_stats['missing_date']} | خارج از بازه={filter_stats['outside_window']}",
         flush=True,
     )
     # بازبینی را به همان ادمینی بفرست که عملیات را آغاز کرده است؛ در غیر این صورت ادمین دوم دکمه‌ها را نمی‌بیند.
@@ -2102,7 +2119,7 @@ def process_source(source, provider="gemini", review_chat_id=None):
         raise RuntimeError("برای دریافت پست‌های بازبینی، REVIEW_CHAT_ID یا ADMIN_USER_IDS باید تنظیم باشد.")
     if not candidates:
         raise NoNewPostsError(
-            f"منبع @{source['account']} بررسی شد، اما پست تازه و واجد شرایطی برای امروز پیدا نشد."
+            f"منبع @{source['account']} بررسی شد، اما پست تازه و واجد شرایطی در بازه {window_label} پیدا نشد."
         )
 
     item = candidates[0]
@@ -3123,7 +3140,7 @@ def main():
     db_init()
     start_web_server()
     print("ربات خبری ناکاما ایران روشن شد؛ فقط قابلیت‌های خبری و هوش مصنوعی فعال‌اند.", flush=True)
-    print("پنل مدیریت با انتخاب Gemini/Groq/SambaNova/Cloudflare Workers AI؛ فقط یک خبرِ امروز در هر درخواست و انتشار با تأیید ادمین.", flush=True)
+    print("پنل مدیریت با انتخاب Gemini/Groq/SambaNova/Cloudflare Workers AI؛ حداکثر یک پست در هر درخواست و انتشار با تأیید ادمین.", flush=True)
 
     threading.Thread(target=handle_telegram_updates, daemon=True).start()
 
