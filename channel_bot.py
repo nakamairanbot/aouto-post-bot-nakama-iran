@@ -123,15 +123,24 @@ def tg(method, **payload):
 
 
 def format_news_caption(heading, title, body, hashtags=""):
-    """قالب ساده پست؛ بدون کادر، جداکننده و هشتگ، با لینک کانال در نقل‌قول."""
-    safe_heading = e(heading)
+    """قالب پست با ایموجی‌های مرتبط در ابتدا و انتهای بخش‌ها؛ بدون کادر و هشتگ."""
+    raw_heading = (heading or "").strip()
+    if "فیلم" in raw_heading or "سریال" in raw_heading or "هالیوود" in raw_heading:
+        heading_prefix, heading_suffix = "🎬 ", "🔥"
+    elif "وان‌پیس" in raw_heading or "وان پیس" in raw_heading or "One Piece" in raw_heading:
+        heading_prefix, heading_suffix = "🏴‍☠️ ", "🌊"
+    elif "انیمه" in raw_heading:
+        heading_prefix, heading_suffix = "🎌 ", "✨"
+    else:
+        heading_prefix, heading_suffix = "✨ ", "🔥"
+    heading_line = f"{heading_prefix}{e(raw_heading)}{heading_suffix}\n\n" if raw_heading else ""
+
     raw_body = (body or "").strip()
-    body_text = e(rtl_safe_text(raw_body))
-    title_block = f"✦ <b>{e(rtl_safe_text(title))}</b>\n\n" if title else ""
+    body_text = f"🎨{e(rtl_safe_text(raw_body))}" if raw_body else ""
+    title_block = f"✦ <b>{e(rtl_safe_text(title))}</b>✨\n\n" if title else ""
     channel_footer = (
         f"\n\n<blockquote>🪄 <a href=\"{html.escape(CHANNEL_LINK, quote=True)}\">Nakama Iran</a></blockquote>"
     )
-    heading_line = f"{safe_heading}\n\n" if heading else ""
     return f"{heading_line}{title_block}{body_text}{channel_footer}"
 
 
@@ -1607,7 +1616,7 @@ def translate_source_item(source, item, provider="gemini", gemini_max_attempts=N
 لحن و حال‌وهوای متن را حفظ کن: کمدی، احساسی، هیجانی یا جدی. محاوره‌ای و انسانی بنویس، نه خبرگزاری‌وار.
 فقط اطلاعات تأییدشده و جزئیات مهم منبع را نگه دار؛ اسم‌ها را دقیق حفظ کن و چیزی نساز.
 نقل‌قول‌ها را معمولاً کلمه‌به‌کلمه ترجمه نکن؛ مفهومشان را با فارسی روان و طبیعی بازگو کن. فقط وقتی عبارت دقیق نقل‌قول خودش اهمیت خبری یا احساسی ویژه‌ای دارد، آن را مستقیم و کوتاه نقل کن.
-از ایموجی‌های مرتبط و متنوع استفاده کن تا متن زنده‌تر شود؛ در صورت تناسب از ایموجی‌های چهره و دست هم کمک بگیر (مثل 😍، 😂، 👀، 🤯، 🙌، 🤝، 👏). ایموجی باید با موضوع یا حس همان جمله جور باشد، نه تزئینی و تصادفی؛ معمولاً ۲ تا ۴ ایموجی در یک پست کوتاه کافی است و در متن خیلی کوتاه حتی کمتر.
+قالب‌گذاری ایموجی: ایموجی‌های مرتبط را کمی بیشتر و در جایگاه‌های قابل‌دیدن‌تر به کار ببر؛ به‌خصوص نزدیک شروع و پایان متن، تا پست از ابتدا تا انتها زنده و خوش‌خوان باشد. قالب کانال خودش در سربرگ، کنار عنوان و ابتدای بدنه نشانه‌های بصری دارد؛ آن‌ها را با چند ایموجی مرتبط در متن و یک پایان‌بندی کوتاه و متناسب کامل کن. معمولاً برای یک پست کوتاه ۳ تا ۵ ایموجی در بدنه مناسب است؛ برای متن خیلی کوتاه کمتر و برای متن بلند فقط در نقاط طبیعی. ایموجی‌های چهره و دست مثل 😍، 😂، 👀، 🤯، 🙌، 🤝 و 👏 هم وقتی با حس خبر جورند استفاده شوند. تنوع داشته باش و ایموجی را بر اساس موضوع و لحن انتخاب کن؛ نه اینکه همیشه از نمونه‌های ثابت استفاده کنی. ایموجی‌ها باید طبیعی و مرتبط باشند، نه تزئینی یا شلوغ‌کننده. از استیکر تصویری یا ایموجی نامرتبط استفاده نکن.
 هشتگ، لینک، امضا و جداکننده تزئینی ننویس.
 اگر متن منبع چند نکته مستقل دارد، آن‌ها را مرتب و کوتاه بیاور؛ وگرنه یک پاراگراف کافی است.
 اگر محتوای قابل‌تأییدی ندارد، دقیقاً NO_VERIFIED_NEWS بده.
